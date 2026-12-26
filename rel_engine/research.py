@@ -1,0 +1,1303 @@
+"""Research providers (Demo & Live Web) with strict sensitive-data scrubbing."""
+
+from __future__ import annotations
+
+import os
+import re
+from abc import ABC, abstractmethod
+from typing import Any
+from urllib.parse import parse_qs, quote_plus, unquote, urlparse
+
+import httpx
+from bs4 import BeautifulSoup
+
+from rel_engine.models import (
+    PartInput,
+    RawFactClaim,
+    SensitiveRecord,
+    SourceAuthority,
+    SourceEvidence,
+)
+
+
+OEM_DOMAINS = (
+    "hpe.com",
+    "siemens.com",
+    "dell.com",
+    "skf.com",
+    "abb.com",
+    "se.com",
+    "rockwellautomation.com",
+    "omron.com",
+    "festo.com",
+    "bosch.com",
+    "honeywell.com",
+    "lenovo.com",
+    "cisco.com",
+)
+DISTRIBUTOR_DOMAINS = (
+    "digikey.com",
+    "rs-online.com",
+    "mouser.com",
+    "tme.eu",
+    "eetgroup.com",
+    "shidirect.com",
+    "shi.ca",
+    "shi.com",
+    "octopart.com",
+    "provantage.com",
+    "directdial.com",
+    "westcoast.co.uk",
+)
+MARKETPLACE_DOMAINS = ("ebay.com", "amazon.com", "newegg.com", "scribd.com", "youtube.com")
+
+
+def classify_source_authority(url: str) -> tuple[SourceAuthority, str]:
+    """Classify a URL into an authority tier and normalized domain."""
+    netloc = urlparse(url).netloc.lower().replace("www.", "")
+    parts = netloc.split(".")
+    root_domain = ".".join(parts[-2:]) if len(parts) >= 2 else netloc
+    if any(netloc == d or netloc.endswith("." + d) for d in OEM_DOMAINS):
+        return SourceAuthority.OFFICIAL_OEM, root_domain
+    if any(netloc == d or netloc.endswith("." + d) for d in DISTRIBUTOR_DOMAINS):
+        return SourceAuthority.AUTHORIZED_DISTRIBUTOR, root_domain
+    if any(netloc == d or netloc.endswith("." + d) for d in MARKETPLACE_DOMAINS):
+        return SourceAuthority.MARKETPLACE, root_domain
+    if netloc:
+        return SourceAuthority.RESELLER, root_domain
+    return SourceAuthority.PUBLIC, ""
+
+
+class SensitiveDataLeakError(RuntimeError):
+    """Raised if sensitive commercial data would be included in a web search."""
+
+
+def assert_no_sensitive_leak(query: str, sensitive: SensitiveRecord) -> None:
+    """Ensure cost, sales, and bidder values are never used in outbound queries."""
+    forbidden_values = [
+        sensitive.cost,
+        sensitive.sales,
+        sensitive.bidder,
+        *sensitive.extra.values(),
+    ]
+    q_low = query.lower()
+    for val in forbidden_values:
+        if val is None:
+            continue
+        s = str(val).strip().lower()
+        if len(s) >= 3 and s in q_low:
+            raise SensitiveDataLeakError(
+                f"Blocked outbound query: sensitive value '{val}' detected in query."
+            )
+
+
+def build_safe_query(part: PartInput) -> str:
+    """Construct a public search query using ONLY part_number and description."""
+    query = part.part_number.strip()
+    if part.description.strip():
+        # Use concise description keywords, never commercial columns
+        desc_words = part.description.strip().split()[:6]
+        query = f"{query} {' '.join(desc_words)}"
+    assert_no_sensitive_leak(query, part.sensitive)
+    return query
+
+
+class ResearchProvider(ABC):
+    """Abstract base for part research providers."""
+
+    name: str = "base"
+
+    @abstractmethod
+    def research_part(
+        self, part: PartInput, countries: list[str]
+    ) -> tuple[list[RawFactClaim], dict[str, str]]:
+        """Return (raw_claims, fetched_pages_by_url)."""
+
+
+class DemoResearchProvider(ResearchProvider):
+    """
+    Offline deterministic provider with realistic public-web fixtures.
+    Includes verified facts, an intentional source conflict, and an
+    unbacked claim to exercise the verification gate in CLI tests.
+    """
+
+    name = "demo"
+
+    def research_part(
+        self, part: PartInput, countries: list[str]
+    ) -> tuple[list[RawFactClaim], dict[str, str]]:
+        build_safe_query(part)  # Enforce data-protection check even in demo mode
+        pn = part.part_number.strip().upper()
+        country_set = {c.strip().upper() for c in countries if c.strip()}
+
+        if pn == "SKF-6205-2RS":
+            return self._fixture_skf_6205(country_set)
+        if pn == "DELL-0X79H3":
+            return self._fixture_dell_0x79h3(country_set)
+        if pn == "SIEMENS-6ES7214-1AG40-0XB0":
+            return self._fixture_siemens_plc(country_set)
+        if pn.startswith("UNKNOWN"):
+            return [], {}
+
+        # Generic fallback for arbitrary part numbers in demo mode
+        return self._fixture_generic(part, country_set)
+
+    def _fixture_skf_6205(
+        self, countries: set[str]
+    ) -> tuple[list[RawFactClaim], dict[str, str]]:
+        pages = {
+            "https://www.skf.com/group/products/rolling-bearings/ball-bearings/deep-groove-ball-bearings/productid-6205-2RSH": (
+                "SKF 6205-2RSH Deep groove ball bearing with seals on both sides. "
+                "Bore diameter 25 mm, Outside diameter 52 mm, Width 15 mm. "
+                "Manufacturer: SKF Group, Country: Sweden, Website: https://www.skf.com. "
+                "Status: In production (Active). Used in electric motors, industrial pumps, and CNC spindles. "
+                "Matching numbers: 6205-2RS1, 6205-2RSH, 6205-2RS."
+            ),
+            "https://www.motion.com/products/sku/00123456": (
+                "Motion Industries (US) - SKF 6205-2RS1 Deep Groove Ball Bearing. "
+                "Asking price: USD 14.85. Condition: New OEM. Stock: 240 units in stock."
+            ),
+            "https://www.bearingboys.co.uk/6205-2RS-SKF-Bearing-1234.htm": (
+                "BearingBoys UK - SKF 6205-2RS. Asking price: GBP 11.20. "
+                "Condition: New. Stock: 85 available. Equivalent alternative: FAG 6205-2RSR (Schaeffler)."
+            ),
+            "https://tenders.example.in/award/motor-pump-2026": (
+                "Public Tender Award: Apex Industrial Pumps Ltd (IN) procured 500x SKF-6205-2RS "
+                "bearings for centrifugal pump overhaul."
+            ),
+            "https://cnc-service.example.de/about": (
+                "Mechatronik GmbH (DE) specializes in repair and maintenance of CNC spindles "
+                "and industrial electric motors."
+            ),
+            "https://industrial-dist.example.ae/catalog": (
+                "Gulf Rotating Equipment LLC (AE) operates in industrial machinery distribution."
+            ),
+        }
+
+        claims = [
+            RawFactClaim(
+                category="part_detail",
+                field_name="product_name",
+                value="Deep Groove Ball Bearing 6205-2RS",
+                evidence=SourceEvidence(
+                    source_url="https://www.skf.com/group/products/rolling-bearings/ball-bearings/deep-groove-ball-bearings/productid-6205-2RSH",
+                    source_title="SKF Official Product Catalog",
+                    snippet="SKF 6205-2RSH Deep groove ball bearing with seals on both sides.",
+                    domain_type="manufacturer",
+                ),
+            ),
+            RawFactClaim(
+                category="part_detail",
+                field_name="part_type",
+                value="Deep Groove Ball Bearing",
+                evidence=SourceEvidence(
+                    source_url="https://www.skf.com/group/products/rolling-bearings/ball-bearings/deep-groove-ball-bearings/productid-6205-2RSH",
+                    source_title="SKF Official Product Catalog",
+                    snippet="Deep groove ball bearing with seals on both sides.",
+                    domain_type="manufacturer",
+                ),
+            ),
+            RawFactClaim(
+                category="part_detail",
+                field_name="specifications",
+                value="25 mm bore x 52 mm OD x 15 mm width, double-sealed",
+                evidence=SourceEvidence(
+                    source_url="https://www.skf.com/group/products/rolling-bearings/ball-bearings/deep-groove-ball-bearings/productid-6205-2RSH",
+                    source_title="SKF Official Product Catalog",
+                    snippet="Bore diameter 25 mm, Outside diameter 52 mm, Width 15 mm.",
+                    domain_type="manufacturer",
+                ),
+            ),
+            RawFactClaim(
+                category="part_detail",
+                field_name="uses",
+                value="Electric motors, industrial pumps, and CNC spindles",
+                evidence=SourceEvidence(
+                    source_url="https://www.skf.com/group/products/rolling-bearings/ball-bearings/deep-groove-ball-bearings/productid-6205-2RSH",
+                    source_title="SKF Official Product Catalog",
+                    snippet="Used in electric motors, industrial pumps, and CNC spindles.",
+                    domain_type="manufacturer",
+                ),
+            ),
+            RawFactClaim(
+                category="part_detail",
+                field_name="in_production",
+                value="Yes (Active)",
+                evidence=SourceEvidence(
+                    source_url="https://www.skf.com/group/products/rolling-bearings/ball-bearings/deep-groove-ball-bearings/productid-6205-2RSH",
+                    source_title="SKF Official Product Catalog",
+                    snippet="Status: In production (Active).",
+                    domain_type="manufacturer",
+                ),
+            ),
+            RawFactClaim(
+                category="matching_number",
+                field_name="matching_number",
+                value="6205-2RS1",
+                evidence=SourceEvidence(
+                    source_url="https://www.skf.com/group/products/rolling-bearings/ball-bearings/deep-groove-ball-bearings/productid-6205-2RSH",
+                    source_title="SKF Official Product Catalog",
+                    snippet="Matching numbers: 6205-2RS1, 6205-2RSH, 6205-2RS.",
+                    domain_type="manufacturer",
+                ),
+            ),
+            RawFactClaim(
+                category="matching_number",
+                field_name="matching_number",
+                value="6205-2RSH",
+                evidence=SourceEvidence(
+                    source_url="https://www.skf.com/group/products/rolling-bearings/ball-bearings/deep-groove-ball-bearings/productid-6205-2RSH",
+                    source_title="SKF Official Product Catalog",
+                    snippet="Matching numbers: 6205-2RS1, 6205-2RSH, 6205-2RS.",
+                    domain_type="manufacturer",
+                ),
+            ),
+            RawFactClaim(
+                category="manufacturer",
+                field_name="manufacturer",
+                value={"name": "SKF Group", "country": "Sweden", "website": "https://www.skf.com"},
+                evidence=SourceEvidence(
+                    source_url="https://www.skf.com/group/products/rolling-bearings/ball-bearings/deep-groove-ball-bearings/productid-6205-2RSH",
+                    source_title="SKF Official Product Catalog",
+                    snippet="Manufacturer: SKF Group, Country: Sweden, Website: https://www.skf.com.",
+                    domain_type="manufacturer",
+                ),
+            ),
+            RawFactClaim(
+                category="supplier",
+                field_name="supplier",
+                value={
+                    "supplier_name": "Motion Industries",
+                    "country": "US",
+                    "asking_price": "USD 14.85",
+                    "condition": "New OEM",
+                    "stock": "240 units",
+                },
+                evidence=SourceEvidence(
+                    source_url="https://www.motion.com/products/sku/00123456",
+                    source_title="Motion Industries Catalog",
+                    snippet="Asking price: USD 14.85. Condition: New OEM. Stock: 240 units in stock.",
+                    domain_type="supplier",
+                ),
+            ),
+            RawFactClaim(
+                category="supplier",
+                field_name="supplier",
+                value={
+                    "supplier_name": "BearingBoys UK",
+                    "country": "UK",
+                    "asking_price": "GBP 11.20",
+                    "condition": "New",
+                    "stock": "85 available",
+                },
+                evidence=SourceEvidence(
+                    source_url="https://www.bearingboys.co.uk/6205-2RS-SKF-Bearing-1234.htm",
+                    source_title="BearingBoys UK",
+                    snippet="Asking price: GBP 11.20. Condition: New. Stock: 85 available.",
+                    domain_type="supplier",
+                ),
+            ),
+            RawFactClaim(
+                category="alternative",
+                field_name="alternative",
+                value={
+                    "part_number": "FAG 6205-2RSR",
+                    "manufacturer": "Schaeffler",
+                    "reason": "Direct dimensional & seal equivalent",
+                },
+                evidence=SourceEvidence(
+                    source_url="https://www.bearingboys.co.uk/6205-2RS-SKF-Bearing-1234.htm",
+                    source_title="BearingBoys UK",
+                    snippet="Equivalent alternative: FAG 6205-2RSR (Schaeffler).",
+                    domain_type="supplier",
+                ),
+            ),
+            RawFactClaim(
+                category="machine",
+                field_name="machine",
+                value="CNC spindles & industrial electric motors",
+                evidence=SourceEvidence(
+                    source_url="https://www.skf.com/group/products/rolling-bearings/ball-bearings/deep-groove-ball-bearings/productid-6205-2RSH",
+                    source_title="SKF Official Product Catalog",
+                    snippet="Used in electric motors, industrial pumps, and CNC spindles.",
+                    domain_type="manufacturer",
+                ),
+            ),
+            RawFactClaim(
+                category="buyer",
+                field_name="buyer",
+                value={
+                    "company_name": "Apex Industrial Pumps Ltd",
+                    "country": "IN",
+                    "signal": "confirmed_purchase",
+                    "machines_linked": ["Centrifugal Pumps"],
+                },
+                evidence=SourceEvidence(
+                    source_url="https://tenders.example.in/award/motor-pump-2026",
+                    source_title="Public Tender Award",
+                    snippet="Apex Industrial Pumps Ltd (IN) procured 500x SKF-6205-2RS bearings",
+                    domain_type="tender",
+                ),
+            ),
+            RawFactClaim(
+                category="buyer",
+                field_name="buyer",
+                value={
+                    "company_name": "Mechatronik GmbH",
+                    "country": "DE",
+                    "signal": "machine_service",
+                    "machines_linked": ["CNC spindles", "Industrial electric motors"],
+                },
+                evidence=SourceEvidence(
+                    source_url="https://cnc-service.example.de/about",
+                    source_title="Mechatronik GmbH",
+                    snippet="Mechatronik GmbH (DE) specializes in repair and maintenance of CNC spindles and industrial electric motors.",
+                    domain_type="company",
+                ),
+            ),
+            RawFactClaim(
+                category="buyer",
+                field_name="buyer",
+                value={
+                    "company_name": "Gulf Rotating Equipment LLC",
+                    "country": "AE",
+                    "signal": "related_industry",
+                    "machines_linked": [],
+                },
+                evidence=SourceEvidence(
+                    source_url="https://industrial-dist.example.ae/catalog",
+                    source_title="Gulf Rotating Equipment",
+                    snippet="Gulf Rotating Equipment LLC (AE) operates in industrial machinery distribution.",
+                    domain_type="company",
+                ),
+            ),
+            # Intentional unbacked claim (snippet does NOT exist in page) to prove verification gate rejects it
+            RawFactClaim(
+                category="supplier",
+                field_name="supplier",
+                value={
+                    "supplier_name": "Unverified Phantom Seller",
+                    "country": "US",
+                    "asking_price": "USD 1.00",
+                    "condition": "New",
+                    "stock": "9999",
+                },
+                evidence=SourceEvidence(
+                    source_url="https://www.motion.com/products/sku/00123456",
+                    source_title="Motion Industries Catalog",
+                    snippet="Unverified Phantom Seller sells this for USD 1.00",
+                    domain_type="supplier",
+                ),
+            ),
+        ]
+        return claims, pages
+
+    def _fixture_dell_0x79h3(
+        self, countries: set[str]
+    ) -> tuple[list[RawFactClaim], dict[str, str]]:
+        pages = {
+            "https://www.dell.com/support/manuals/poweredge-r740": (
+                "Dell PowerEdge R740 System Board / Motherboard Part 0X79H3 (X79H3). "
+                "Manufacturer: Dell Technologies, Country: US, Website: https://www.dell.com. "
+                "Used in Dell PowerEdge R740 and R740xd rack servers. Status: End of Life (Refurbished market)."
+            ),
+            "https://www.serversupply.com/DELL-0X79H3": (
+                "ServerSupply (US) - Dell 0X79H3 System Board. Asking price: USD 425.00. "
+                "Condition: Refurbished. Stock: 12 in stock. Matching numbers: X79H3, 0X79H3, CN-0X79H3. "
+                "Note: New OEM stock still in limited production."
+            ),
+            "https://datacenter-ops.example.uk/infrastructure": (
+                "Thames Cloud Hosting Ltd (UK) operates 400+ Dell PowerEdge R740 servers in London data centres."
+            ),
+        }
+
+        claims = [
+            RawFactClaim(
+                category="part_detail",
+                field_name="product_name",
+                value="Dell PowerEdge R740 System Board (0X79H3)",
+                evidence=SourceEvidence(
+                    source_url="https://www.dell.com/support/manuals/poweredge-r740",
+                    source_title="Dell Support Manual",
+                    snippet="Dell PowerEdge R740 System Board / Motherboard Part 0X79H3 (X79H3).",
+                    domain_type="manufacturer",
+                ),
+            ),
+            RawFactClaim(
+                category="part_detail",
+                field_name="part_type",
+                value="Server System Board / Motherboard",
+                evidence=SourceEvidence(
+                    source_url="https://www.dell.com/support/manuals/poweredge-r740",
+                    source_title="Dell Support Manual",
+                    snippet="Dell PowerEdge R740 System Board / Motherboard",
+                    domain_type="manufacturer",
+                ),
+            ),
+            RawFactClaim(
+                category="part_detail",
+                field_name="uses",
+                value="Dell PowerEdge R740 and R740xd rack servers",
+                evidence=SourceEvidence(
+                    source_url="https://www.dell.com/support/manuals/poweredge-r740",
+                    source_title="Dell Support Manual",
+                    snippet="Used in Dell PowerEdge R740 and R740xd rack servers.",
+                    domain_type="manufacturer",
+                ),
+            ),
+            # Conflict example: two sources disagree on in_production
+            RawFactClaim(
+                category="part_detail",
+                field_name="in_production",
+                value="No (End of Life)",
+                evidence=SourceEvidence(
+                    source_url="https://www.dell.com/support/manuals/poweredge-r740",
+                    source_title="Dell Support Manual",
+                    snippet="Status: End of Life (Refurbished market).",
+                    domain_type="manufacturer",
+                ),
+            ),
+            RawFactClaim(
+                category="part_detail",
+                field_name="in_production",
+                value="Yes (Limited production)",
+                evidence=SourceEvidence(
+                    source_url="https://www.serversupply.com/DELL-0X79H3",
+                    source_title="ServerSupply",
+                    snippet="Note: New OEM stock still in limited production.",
+                    domain_type="supplier",
+                ),
+            ),
+            RawFactClaim(
+                category="matching_number",
+                field_name="matching_number",
+                value="X79H3",
+                evidence=SourceEvidence(
+                    source_url="https://www.serversupply.com/DELL-0X79H3",
+                    source_title="ServerSupply",
+                    snippet="Matching numbers: X79H3, 0X79H3, CN-0X79H3.",
+                    domain_type="supplier",
+                ),
+            ),
+            RawFactClaim(
+                category="manufacturer",
+                field_name="manufacturer",
+                value={"name": "Dell Technologies", "country": "US", "website": "https://www.dell.com"},
+                evidence=SourceEvidence(
+                    source_url="https://www.dell.com/support/manuals/poweredge-r740",
+                    source_title="Dell Support Manual",
+                    snippet="Manufacturer: Dell Technologies, Country: US, Website: https://www.dell.com.",
+                    domain_type="manufacturer",
+                ),
+            ),
+            RawFactClaim(
+                category="supplier",
+                field_name="supplier",
+                value={
+                    "supplier_name": "ServerSupply",
+                    "country": "US",
+                    "asking_price": "USD 425.00",
+                    "condition": "Refurbished",
+                    "stock": "12 in stock",
+                },
+                evidence=SourceEvidence(
+                    source_url="https://www.serversupply.com/DELL-0X79H3",
+                    source_title="ServerSupply",
+                    snippet="Asking price: USD 425.00. Condition: Refurbished. Stock: 12 in stock.",
+                    domain_type="supplier",
+                ),
+            ),
+            RawFactClaim(
+                category="machine",
+                field_name="machine",
+                value="Dell PowerEdge R740 / R740xd",
+                evidence=SourceEvidence(
+                    source_url="https://www.dell.com/support/manuals/poweredge-r740",
+                    source_title="Dell Support Manual",
+                    snippet="Used in Dell PowerEdge R740 and R740xd rack servers.",
+                    domain_type="manufacturer",
+                ),
+            ),
+            RawFactClaim(
+                category="buyer",
+                field_name="buyer",
+                value={
+                    "company_name": "Thames Cloud Hosting Ltd",
+                    "country": "UK",
+                    "signal": "machine_service",
+                    "machines_linked": ["Dell PowerEdge R740"],
+                },
+                evidence=SourceEvidence(
+                    source_url="https://datacenter-ops.example.uk/infrastructure",
+                    source_title="Thames Cloud Hosting",
+                    snippet="Thames Cloud Hosting Ltd (UK) operates 400+ Dell PowerEdge R740 servers in London data centres.",
+                    domain_type="company",
+                ),
+            ),
+        ]
+        return claims, pages
+
+    def _fixture_siemens_plc(
+        self, countries: set[str]
+    ) -> tuple[list[RawFactClaim], dict[str, str]]:
+        pages = {
+            "https://mall.industry.siemens.com/mall/en/ww/Catalog/Product/6ES7214-1AG40-0XB0": (
+                "SIMATIC S7-1200, CPU 1214C, compact CPU, DC/DC/DC. "
+                "Manufacturer: Siemens AG, Country: Germany, Website: https://www.siemens.com. "
+                "Status: In production. Used in automated packaging lines and factory conveyors."
+            ),
+            "https://www.radwell.com/Shop?q=6ES7214-1AG40-0XB0": (
+                "Radwell International (US) - 6ES7214-1AG40-0XB0. Asking price: USD 589.00. "
+                "Condition: New Surplus. Stock: 7 in stock."
+            ),
+        }
+        claims = [
+            RawFactClaim(
+                category="part_detail",
+                field_name="product_name",
+                value="SIMATIC S7-1200 CPU 1214C DC/DC/DC",
+                evidence=SourceEvidence(
+                    source_url="https://mall.industry.siemens.com/mall/en/ww/Catalog/Product/6ES7214-1AG40-0XB0",
+                    source_title="Siemens Industry Mall",
+                    snippet="SIMATIC S7-1200, CPU 1214C, compact CPU, DC/DC/DC.",
+                    domain_type="manufacturer",
+                ),
+            ),
+            RawFactClaim(
+                category="part_detail",
+                field_name="part_type",
+                value="Programmable Logic Controller (PLC)",
+                evidence=SourceEvidence(
+                    source_url="https://mall.industry.siemens.com/mall/en/ww/Catalog/Product/6ES7214-1AG40-0XB0",
+                    source_title="Siemens Industry Mall",
+                    snippet="SIMATIC S7-1200, CPU 1214C, compact CPU",
+                    domain_type="manufacturer",
+                ),
+            ),
+            RawFactClaim(
+                category="part_detail",
+                field_name="in_production",
+                value="Yes",
+                evidence=SourceEvidence(
+                    source_url="https://mall.industry.siemens.com/mall/en/ww/Catalog/Product/6ES7214-1AG40-0XB0",
+                    source_title="Siemens Industry Mall",
+                    snippet="Status: In production.",
+                    domain_type="manufacturer",
+                ),
+            ),
+            RawFactClaim(
+                category="manufacturer",
+                field_name="manufacturer",
+                value={"name": "Siemens AG", "country": "Germany", "website": "https://www.siemens.com"},
+                evidence=SourceEvidence(
+                    source_url="https://mall.industry.siemens.com/mall/en/ww/Catalog/Product/6ES7214-1AG40-0XB0",
+                    source_title="Siemens Industry Mall",
+                    snippet="Manufacturer: Siemens AG, Country: Germany, Website: https://www.siemens.com.",
+                    domain_type="manufacturer",
+                ),
+            ),
+            RawFactClaim(
+                category="supplier",
+                field_name="supplier",
+                value={
+                    "supplier_name": "Radwell International",
+                    "country": "US",
+                    "asking_price": "USD 589.00",
+                    "condition": "New Surplus",
+                    "stock": "7 in stock",
+                },
+                evidence=SourceEvidence(
+                    source_url="https://www.radwell.com/Shop?q=6ES7214-1AG40-0XB0",
+                    source_title="Radwell International",
+                    snippet="Asking price: USD 589.00. Condition: New Surplus. Stock: 7 in stock.",
+                    domain_type="supplier",
+                ),
+            ),
+            RawFactClaim(
+                category="machine",
+                field_name="machine",
+                value="Automated packaging lines and factory conveyors",
+                evidence=SourceEvidence(
+                    source_url="https://mall.industry.siemens.com/mall/en/ww/Catalog/Product/6ES7214-1AG40-0XB0",
+                    source_title="Siemens Industry Mall",
+                    snippet="Used in automated packaging lines and factory conveyors.",
+                    domain_type="manufacturer",
+                ),
+            ),
+        ]
+        return claims, pages
+
+    def _fixture_generic(
+        self, part: PartInput, countries: set[str]
+    ) -> tuple[list[RawFactClaim], dict[str, str]]:
+        url = f"https://catalog.example.com/part/{quote_plus(part.part_number)}"
+        desc = part.description or "Industrial component"
+        pages = {
+            url: f"Part {part.part_number}: {desc}. Public catalog reference listing."
+        }
+        claims = [
+            RawFactClaim(
+                category="part_detail",
+                field_name="product_name",
+                value=f"{part.part_number} ({desc})",
+                evidence=SourceEvidence(
+                    source_url=url,
+                    source_title="Public Catalog Reference",
+                    snippet=f"Part {part.part_number}: {desc}.",
+                    domain_type="public",
+                ),
+            )
+        ]
+        return claims, pages
+
+
+class LiveResearchProvider(ResearchProvider):
+    """
+    Live public-web research provider using httpx + BeautifulSoup.
+    Searches DuckDuckGo HTML for public manufacturer/supplier/demand pages and
+    optionally uses Gemini (google-genai) if GEMINI_API_KEY is configured.
+    """
+
+    name = "live"
+
+    def __init__(self, timeout: float = 12.0, max_pages: int = 6) -> None:
+        self.timeout = timeout
+        self.max_pages = max_pages
+
+    def research_part(
+        self, part: PartInput, countries: list[str]
+    ) -> tuple[list[RawFactClaim], dict[str, str]]:
+        base_query = build_safe_query(part)
+        queries = [
+            base_query,
+            f"{part.part_number.strip()} price stock supplier",
+            f"{part.part_number.strip()} manufacturer datasheet specifications",
+            f'"{part.part_number.strip()}" ("tender" OR "procured" OR "data center" OR "maintenance" OR "contact")',
+        ]
+        pages: dict[str, str] = {}
+        claims: list[RawFactClaim] = []
+        serper_snippets: dict[str, tuple[str, str]] = {}
+        api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            )
+        }
+        self._serper_cache: dict[str, tuple[str, str]] = {}
+        urls = []
+        for q in queries:
+            assert_no_sensitive_leak(q, part.sensitive)
+            for u in self._search_duckduckgo(q):
+                if u not in urls:
+                    urls.append(u)
+        serper_snippets = dict(self._serper_cache)
+
+        # Sort URLs by authority tier first so OEM & authorized distributors are always checked first
+        authority_rank = {
+            SourceAuthority.OFFICIAL_OEM: 0,
+            SourceAuthority.AUTHORIZED_DISTRIBUTOR: 1,
+            SourceAuthority.RESELLER: 2,
+            SourceAuthority.MARKETPLACE: 3,
+            SourceAuthority.PUBLIC: 4,
+        }
+        skip_domains = ("youtube.com", "youtu.be", "facebook.com", "instagram.com", "tiktok.com")
+        ordered_urls = sorted(
+            [u for u in urls if not any(d in u.lower() for d in skip_domains)],
+            key=lambda u: (authority_rank.get(classify_source_authority(u)[0], 4), u),
+        )
+        ordered_urls.extend(u for u in urls if u not in ordered_urls)
+
+        fetch_notes: list[str] = []
+        with httpx.Client(timeout=self.timeout, follow_redirects=True, headers=headers) as client:
+            for url in ordered_urls[:15]:
+                if len(pages) >= self.max_pages:
+                    break
+                try:
+                    resp = client.get(url)
+                    ctype = resp.headers.get("content-type", "")
+                    if resp.status_code != 200 or "text/html" not in ctype:
+                        fetch_notes.append(f"{resp.status_code}")
+                        continue
+                    soup = BeautifulSoup(resp.text, "lxml")
+                    title = (soup.title.string or "").strip() if soup.title else url
+                    meta_desc_tag = soup.find("meta", attrs={"name": "description"})
+                    meta_desc = (meta_desc_tag.get("content", "") or "").strip() if meta_desc_tag else ""
+                    body_text = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))[:15000]
+                    text = f"{title}. {meta_desc}. {body_text}".strip()
+                    if len(body_text) < 120:
+                        continue
+                    pages[url] = text
+                    if api_key:
+                        claims.extend(
+                            self._extract_with_gemini(api_key, part.part_number, url, title, text)
+                        )
+                    else:
+                        claims.extend(
+                            self._extract_deterministic(part.part_number, url, title, text)
+                        )
+                except Exception as exc:
+                    fetch_notes.append(type(exc).__name__)
+                    continue
+
+        # Always extract from Serper's live Google snippets for all remaining URLs
+        if serper_snippets:
+            for url, (title, snippet) in sorted(serper_snippets.items()):
+                if url in pages or any(d in url.lower() for d in skip_domains):
+                    continue
+                text = f"{title}. {snippet}".strip()
+                pages[url] = text
+                claims.extend(
+                    self._extract_deterministic(part.part_number, url, title, text)
+                )
+
+        if not urls:
+            print(
+                f"[live-debug] Search engines returned 0 URLs for '{part.part_number}' "
+                f"(status: {getattr(self, '_last_search_status', 'unknown')})."
+            )
+        else:
+            note_str = f", fetch_skips={fetch_notes[:6]}" if fetch_notes else ""
+            print(
+                f"[live-debug] Found {len(urls)} URL(s), fetched {len(pages)} page(s), "
+                f"extracted {len(claims)} raw claim(s){note_str}."
+            )
+
+        return claims, pages
+
+    def _extract_with_gemini(
+        self, api_key: str, part_number: str, url: str, title: str, text: str
+    ) -> list[RawFactClaim]:
+        """Extract structured claims with verbatim snippets using google-genai."""
+        try:
+            import json
+            from google import genai
+
+            client = genai.Client(api_key=api_key)
+            prompt = (
+                f"Extract verified facts ONLY from the page text below for part '{part_number}'.\n"
+                "Return a JSON array of objects with keys: category, field_name, value, snippet.\n"
+                "Valid categories: part_detail, matching_number, manufacturer, supplier, machine, buyer, alternative.\n"
+                "For every item, 'snippet' MUST be an exact verbatim substring from the page text.\n"
+                "If a fact is not in the text, omit it. Do NOT guess.\n\n"
+                f"Page URL: {url}\nPage Title: {title}\nPage Text:\n{text[:8000]}"
+            )
+            resp = client.models.generate_content(
+                model="gemini-2.5-flash",
+                contents=prompt,
+            )
+            raw = (resp.text or "").strip()
+            match = re.search(r"\[.*\]", raw, re.DOTALL)
+            if not match:
+                return self._extract_deterministic(part_number, url, title, text)
+            items = json.loads(match.group(0))
+            claims: list[RawFactClaim] = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                snippet = str(item.get("snippet", "")).strip()
+                if not snippet:
+                    continue
+                claims.append(
+                    RawFactClaim(
+                        category=str(item.get("category", "part_detail")),
+                        field_name=str(item.get("field_name", "product_name")),
+                        value=item.get("value", ""),
+                        evidence=SourceEvidence(
+                            source_url=url,
+                            source_title=title,
+                            snippet=snippet,
+                            domain_type="public",
+                        ),
+                    )
+                )
+            return claims or self._extract_deterministic(part_number, url, title, text)
+        except Exception:
+            return self._extract_deterministic(part_number, url, title, text)
+
+    def _extract_ddg_url(self, href: str) -> str | None:
+        if not href:
+            return None
+        if href.startswith("//"):
+            href = "https:" + href
+        if "duckduckgo.com/l/?" in href:
+            qs = parse_qs(urlparse(href).query)
+            uddg = qs.get("uddg", [])
+            return unquote(uddg[0]) if uddg else None
+        if href.startswith("http"):
+            return href
+        return None
+
+    def _search_google_serper(self, query: str, api_key: str) -> list[str]:
+        try:
+            with httpx.Client(timeout=self.timeout) as client:
+                resp = client.post(
+                    "https://google.serper.dev/search",
+                    headers={"X-API-KEY": api_key, "Content-Type": "application/json"},
+                    json={"q": query, "gl": "us", "hl": "en", "num": 20},
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    links: list[str] = []
+                    cache = getattr(self, "_serper_cache", None)
+                    for item in data.get("organic", []):
+                        if isinstance(item, dict) and item.get("link"):
+                            link = item["link"]
+                            links.append(link)
+                            if isinstance(cache, dict):
+                                snip = str(item.get("snippet", ""))
+                                price_info = item.get("price") or item.get("priceRange")
+                                if price_info and str(price_info) not in snip:
+                                    snip = f"{snip} Price: {price_info}".strip()
+                                cache[link] = (
+                                    str(item.get("title", "")),
+                                    snip,
+                                )
+                    return links
+        except Exception:
+            pass
+        return []
+
+    def _search_google_cse(self, query: str, api_key: str, cse_id: str) -> list[str]:
+        try:
+            with httpx.Client(timeout=self.timeout) as client:
+                resp = client.get(
+                    "https://www.googleapis.com/customsearch/v1",
+                    params={"key": api_key, "cx": cse_id, "q": query, "num": 10},
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    return [
+                        item["link"]
+                        for item in data.get("items", [])
+                        if isinstance(item, dict) and item.get("link")
+                    ]
+        except Exception:
+            pass
+        return []
+
+    def _search_google_gemini_grounding(self, query: str, api_key: str) -> list[str]:
+        """Use Gemini's built-in Google Search grounding to get live Google URLs."""
+        try:
+            from google import genai
+            from google.genai import types
+
+            client = genai.Client(api_key=api_key)
+            resp = client.models.generate_content(
+                model="gemini-2.5-flash",
+                contents=f"Search Google for: {query}",
+                config=types.GenerateContentConfig(
+                    tools=[types.Tool(google_search=types.GoogleSearch())]
+                ),
+            )
+            urls: list[str] = []
+            for cand in resp.candidates or []:
+                gm = getattr(cand, "grounding_metadata", None)
+                if not gm:
+                    continue
+                for chunk in getattr(gm, "grounding_chunks", []) or []:
+                    web = getattr(chunk, "web", None)
+                    uri = getattr(web, "uri", None) if web else None
+                    if uri and uri.startswith("http") and uri not in urls:
+                        urls.append(uri)
+            return urls
+        except Exception:
+            return []
+
+    def _search_duckduckgo(self, query: str) -> list[str]:
+        serper_key = os.environ.get("SERPER_API_KEY")
+        if serper_key:
+            urls = self._search_google_serper(query, serper_key)
+            if urls:
+                self._last_search_status = "google_serper=200"
+                return urls
+
+        cse_key = os.environ.get("GOOGLE_CSE_API_KEY")
+        cse_id = os.environ.get("GOOGLE_CSE_ID")
+        if cse_key and cse_id:
+            urls = self._search_google_cse(query, cse_key, cse_id)
+            if urls:
+                self._last_search_status = "google_cse=200"
+                return urls
+
+        gemini_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        if gemini_key:
+            urls = self._search_google_gemini_grounding(query, gemini_key)
+            if urls:
+                self._last_search_status = "google_gemini_grounding=200"
+                return urls
+
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        urls: list[str] = []
+        statuses: list[str] = []
+        try:
+            with httpx.Client(timeout=self.timeout, follow_redirects=True, headers=headers) as client:
+                resp = client.get(f"https://html.duckduckgo.com/html/?q={quote_plus(query)}")
+                statuses.append(f"ddg={resp.status_code}")
+                if resp.status_code == 200:
+                    soup = BeautifulSoup(resp.text, "lxml")
+                    for a in soup.select("a.result__a"):
+                        resolved = self._extract_ddg_url(a.get("href", ""))
+                        if resolved and resolved not in urls:
+                            urls.append(resolved)
+
+                if not urls:
+                    bing = client.get(f"https://www.bing.com/search?q={quote_plus(query)}")
+                    statuses.append(f"bing={bing.status_code}")
+                    if bing.status_code == 200:
+                        b_soup = BeautifulSoup(bing.text, "lxml")
+                        for a in b_soup.select("li.b_algo h2 a"):
+                            href = a.get("href", "")
+                            if href.startswith("http") and href not in urls:
+                                urls.append(href)
+        except Exception as exc:
+            statuses.append(f"err={type(exc).__name__}")
+        self._last_search_status = ", ".join(statuses)
+        return urls
+
+    def _find_part_match(self, part_number: str, text: str) -> re.Match[str] | None:
+        """Match part number even if spaces/hyphens differ slightly."""
+        exact = re.search(re.escape(part_number), text, re.IGNORECASE)
+        if exact:
+            return exact
+        compact = re.sub(r"[^A-Za-z0-9]", "", part_number)
+        if len(compact) >= 5:
+            pattern = r"[-_\s]*".join(re.escape(ch) for ch in compact)
+            return re.search(pattern, text, re.IGNORECASE)
+        return None
+
+    def _extract_deterministic(
+        self, part_number: str, url: str, title: str, text: str
+    ) -> list[RawFactClaim]:
+        claims: list[RawFactClaim] = []
+        pn_match = self._find_part_match(part_number, text)
+        if not pn_match:
+            return claims
+
+        pn_idx = pn_match.start()
+        start = max(0, pn_idx - 60)
+        end = min(len(text), pn_idx + 200)
+        snippet = text[start:end].strip()
+        authority, root_domain = classify_source_authority(url)
+
+        def _ev(dtype: str = "public", snip: str = snippet) -> SourceEvidence:
+            return SourceEvidence(
+                source_url=url,
+                source_title=title,
+                snippet=snip,
+                domain_type=dtype,
+                authority_tier=authority,
+                source_domain=root_domain,
+            )
+
+        clean_title = title.split("|")[0].split(" - ")[0].strip()[:120]
+        # Only emit product_name if it adds real descriptive text beyond the bare part number
+        is_bare_pn = re.sub(r"[^A-Za-z0-9]", "", clean_title).lower() == re.sub(
+            r"[^A-Za-z0-9]", "", part_number
+        ).lower()
+        if clean_title and not is_bare_pn:
+            claims.append(
+                RawFactClaim(
+                    category="part_detail",
+                    field_name="product_name",
+                    value=clean_title,
+                    evidence=_ev("public", snippet),
+                )
+            )
+
+        # Detect part type (avoid UI words like bare "Switch")
+        type_match = re.search(
+            r"\b(Programmable Logic Controller|PLC|CPU|Deep Groove Ball Bearing|Ball Bearing|Bearing|"
+            r"System Board|Motherboard|Power Supply|Controller|Sensor|Valve|Pump|Motor|"
+            r"Ethernet Switch|Limit Switch|Inverter|Servo Drive|Drive|Module|Relay)\b",
+            text,
+            re.IGNORECASE,
+        )
+        if type_match:
+            t_start = max(0, type_match.start() - 30)
+            t_end = min(len(text), type_match.end() + 50)
+            claims.append(
+                RawFactClaim(
+                    category="part_detail",
+                    field_name="part_type",
+                    value=type_match.group(1),
+                    evidence=_ev("public", text[t_start:t_end].strip()),
+                )
+            )
+
+        # Detect technical specifications (industrial + IT/server/storage)
+        spec_match = re.search(
+            r"([^.]{0,60}\b(?:\d+(?:\.\d+)?\s?(?:V|VDC|VAC|A|W|kW|mm|cm|KB|MB|GB|TB|DI|DO|AI|Hz|GHz|Gbps|RPM)|"
+            r"IP\d{2}|PROFINET|Modbus|NVMe|SAS|SATA|PCIe|DDR[45]|SFF|LFF|U\.[23]|2\.5\"?|3\.5\"?)\b[^.]{0,80})",
+            text,
+            re.IGNORECASE,
+        )
+        if spec_match:
+            spec_snip = spec_match.group(1).strip()
+            claims.append(
+                RawFactClaim(
+                    category="part_detail",
+                    field_name="specifications",
+                    value=spec_snip[:160],
+                    evidence=_ev("public", spec_snip),
+                )
+            )
+
+        # Detect lifecycle / production status
+        prod_match = re.search(
+            r"\b(in production|active product|discontinued|end of life|obsolete|phase[- ]?out)\b",
+            text,
+            re.IGNORECASE,
+        )
+        if prod_match:
+            p_s = max(0, prod_match.start() - 30)
+            p_e = min(len(text), prod_match.end() + 40)
+            status_word = prod_match.group(1)
+            val = "No (Discontinued / End of Life)" if any(
+                w in status_word.lower() for w in ("discontinued", "end", "obsolete", "phase")
+            ) else "Yes (Active)"
+            claims.append(
+                RawFactClaim(
+                    category="part_detail",
+                    field_name="in_production",
+                    value=val,
+                    evidence=_ev("public", text[p_s:p_e].strip()),
+                )
+            )
+
+        # Detect matching / alternative part numbers (e.g. 868845-001-AM, 838087-B21, cross-refs)
+        alt_patterns = [
+            re.compile(rf"\b({re.escape(part_number)}-[A-Z0-9]{{1,5}})\b", re.IGNORECASE),
+            re.compile(r"\b(\d{6}-(?:B21|001|S21|K21|L21|191|591))\b", re.IGNORECASE),
+            re.compile(r"(?:replaces|equivalent|alternative|cross[- ]?ref(?:erence)?)[:\s]+([A-Z0-9\-]{5,22})", re.IGNORECASE),
+        ]
+        seen_alts: set[str] = set()
+        for pat in alt_patterns:
+            for m_alt in pat.finditer(text):
+                alt_pn = m_alt.group(1).strip().upper()
+                if alt_pn == part_number.strip().upper() or alt_pn in seen_alts:
+                    continue
+                seen_alts.add(alt_pn)
+                a_s = max(0, m_alt.start() - 30)
+                a_e = min(len(text), m_alt.end() + 50)
+                claims.append(
+                    RawFactClaim(
+                        category="matching_number",
+                        field_name="matching_number",
+                        value=alt_pn,
+                        evidence=_ev("public", text[a_s:a_e].strip()),
+                    )
+                )
+                if len(seen_alts) >= 4:
+                    break
+            if len(seen_alts) >= 4:
+                break
+
+        # Detect specific machine / server models where the part is used
+        machine_models = re.findall(
+            r"\b((?:HPE\s+)?ProLiant\s+(?:DL|ML|BL|SY)\s?\d{3,4}(?:\s+Gen\d+)?|"
+            r"(?:Dell\s+)?PowerEdge\s+[RTMC]\d{3,4}[a-z]*|"
+            r"SIMATIC\s+S7-\d{3,4}|"
+            r"ThinkSystem\s+S[RT]\d{3}|"
+            r"Cisco\s+UCS\s+[A-Z0-9\-]+)\b",
+            text,
+            re.IGNORECASE,
+        )
+        for mod in dict.fromkeys(m.strip() for m in machine_models):
+            m_mod = re.search(re.escape(mod), text, re.IGNORECASE)
+            if m_mod:
+                ms = max(0, m_mod.start() - 25)
+                me = min(len(text), m_mod.end() + 45)
+                claims.append(
+                    RawFactClaim(
+                        category="machine",
+                        field_name="machine",
+                        value=mod,
+                        evidence=_ev("public", text[ms:me].strip()),
+                    )
+                )
+
+        # Detect uses / machines / applications
+        use_match = re.search(
+            r"([^.]{0,40}\b(?:used in|designed for|suitable for|compatible with|for HPE|for Dell|ProLiant|PowerEdge|"
+            r"automation|packaging|conveyor|CNC|server|servers|storage|data cent(?:er|re)|pump|motor|factory|machinery)\b[^.]{0,80})",
+            text,
+            re.IGNORECASE,
+        )
+        if use_match:
+            u_snip = use_match.group(1).strip()
+            # Prefer real machine/use text over bare page titles
+            if not any(noise in u_snip.lower() for noise in ("shop ", " | ", "cart", "wishlist")):
+                claims.append(
+                    RawFactClaim(
+                        category="part_detail",
+                        field_name="uses",
+                        value=u_snip[:160],
+                        evidence=_ev("public", u_snip),
+                    )
+                )
+
+        # Detect known OEM manufacturers ONLY near the title or part number (avoid footer brand lists)
+        known_oems = {
+            "Hewlett Packard Enterprise": ("Hewlett Packard Enterprise (HPE)", "US", "https://www.hpe.com"),
+            "HPE": ("Hewlett Packard Enterprise (HPE)", "US", "https://www.hpe.com"),
+            "Siemens": ("Siemens AG", "Germany", "https://www.siemens.com"),
+            "SKF": ("SKF Group", "Sweden", "https://www.skf.com"),
+            "Dell": ("Dell Technologies", "US", "https://www.dell.com"),
+            "Lenovo": ("Lenovo", "China/US", "https://www.lenovo.com"),
+            "Cisco": ("Cisco Systems", "US", "https://www.cisco.com"),
+            "Supermicro": ("Supermicro", "US", "https://www.supermicro.com"),
+            "Samsung": ("Samsung Electronics", "South Korea", "https://www.samsung.com"),
+            "Micron": ("Micron Technology", "US", "https://www.micron.com"),
+            "Seagate": ("Seagate Technology", "US", "https://www.seagate.com"),
+            "ABB": ("ABB Ltd", "Switzerland", "https://new.abb.com"),
+            "Schneider": ("Schneider Electric", "France", "https://www.se.com"),
+            "Allen-Bradley": ("Rockwell Automation", "US", "https://www.rockwellautomation.com"),
+            "Omron": ("Omron Corporation", "Japan", "https://www.omron.com"),
+            "Festo": ("Festo SE", "Germany", "https://www.festo.com"),
+            "Bosch": ("Robert Bosch GmbH", "Germany", "https://www.bosch.com"),
+            "Honeywell": ("Honeywell", "US", "https://www.honeywell.com"),
+        }
+        oem_window_start = max(0, pn_idx - 120)
+        oem_window_end = min(len(text), pn_idx + 120)
+        oem_scope = f"{title} {text[oem_window_start:oem_window_end]}"
+        for kw, (oem_name, oem_country, oem_site) in known_oems.items():
+            m_oem = re.search(rf"\b{re.escape(kw)}\b", oem_scope, re.IGNORECASE)
+            if m_oem:
+                # Find the exact snippet inside `text` so verification passes
+                m_in_text = re.search(rf"\b{re.escape(kw)}\b", text, re.IGNORECASE)
+                if m_in_text:
+                    o_start = max(0, m_in_text.start() - 40)
+                    o_end = min(len(text), m_in_text.end() + 80)
+                    claims.append(
+                        RawFactClaim(
+                            category="manufacturer",
+                            field_name="manufacturer",
+                            value={"name": oem_name, "country": oem_country, "website": oem_site},
+                            evidence=_ev("manufacturer", text[o_start:o_end].strip()),
+                        )
+                    )
+                    break
+
+        # Detect compatible / 3rd-party replacement manufacturers (separate from OEM & resellers)
+        compat_makers = (
+            "AddOn Networks",
+            "AddOn",
+            "Integral",
+            "Axiom",
+            "Crucial",
+            "Kingston",
+            "Arch Memory",
+            "Nemix",
+            "CMS",
+        )
+        for cm in compat_makers:
+            m_cm = re.search(rf"\b{re.escape(cm)}\b", f"{title} {text[oem_window_start:oem_window_end]}", re.IGNORECASE)
+            if m_cm:
+                m_cm_text = re.search(rf"\b{re.escape(cm)}\b", text, re.IGNORECASE)
+                if m_cm_text:
+                    c_s = max(0, m_cm_text.start() - 30)
+                    c_e = min(len(text), m_cm_text.end() + 70)
+                    claims.append(
+                        RawFactClaim(
+                            category="compatible_manufacturer",
+                            field_name="compatible_manufacturer",
+                            value=cm,
+                            evidence=_ev("manufacturer", text[c_s:c_e].strip()),
+                        )
+                    )
+                    break
+
+        # Detect supplier price & stock (ignore $0 / €0 bogus prices)
+        price_match = re.search(
+            r"((?:USD|EUR|GBP|INR|US\$|\$|€|£)\s?\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|(?:USD|EUR|GBP|INR|US\$|\$|€|£)\s?\d+(?:\.\d{1,2})?)",
+            text,
+        )
+        if price_match:
+            raw_price = price_match.group(1)
+            numeric_str = re.sub(r"[^0-9.]", "", raw_price)
+            try:
+                numeric_val = float(numeric_str) if numeric_str else 0.0
+            except ValueError:
+                numeric_val = 0.0
+            p_start = max(0, price_match.start() - 40)
+            p_end = min(len(text), price_match.end() + 80)
+            domain = urlparse(url).netloc.replace("www.", "")
+            supplier_label = domain.split(".")[0].capitalize() if domain else clean_title[:45]
+            if domain:
+                supplier_label = f"{supplier_label} ({domain})"
+            stock_match = re.search(r"(\d+\s+(?:in stock|available|units)|in stock)", text, re.IGNORECASE)
+            sold_match = re.search(r"(\d+\+?\s+sold|\d+\s+units\s+(?:sold|procured))", text, re.IGNORECASE)
+            cond_val = sold_match.group(1) if sold_match else "Not found"
+            claims.append(
+                RawFactClaim(
+                    category="supplier",
+                    field_name="supplier",
+                    value={
+                        "supplier_name": supplier_label,
+                        "country": "Not found",
+                        "asking_price": raw_price if numeric_val > 0 else "Price unavailable",
+                        "condition": cond_val,
+                        "stock": stock_match.group(1) if stock_match else "Not found",
+                    },
+                    evidence=_ev("supplier", text[p_start:p_end].strip()),
+                )
+            )
+
+        # Strict buyer detection: require a legal entity suffix + genuine procurement/usage signal
+        nav_noise = ("view all", "white box", "switches", "accessories", "monitors", "trusted supplier", "shipping", "menu")
+        company_match = re.search(
+            r"\b([A-Z][A-Za-z0-9&.\- ]{2,40}\s(?:Ltd|GmbH|Inc|Corp|LLC|Pvt|PLC|AG|BV))\b",
+            text,
+        )
+        if company_match:
+            comp_name = company_match.group(1).strip()
+            c_start = max(0, company_match.start() - 40)
+            c_end = min(len(text), company_match.end() + 90)
+            ctx = text[c_start:c_end].strip()
+            ctx_low = ctx.lower()
+            has_buyer_signal = bool(
+                re.search(
+                    r"\b(procured|purchased|bought|tender|awarded|contract|deployed|operates|data cent(?:er|re)|maintenance|repair)\b",
+                    ctx_low,
+                )
+            )
+            if has_buyer_signal and not any(n in ctx_low for n in nav_noise):
+                is_confirmed = bool(
+                    re.search(r"\b(procured|purchased|bought|tender|awarded|contract)\b", ctx_low)
+                )
+                email_m = re.search(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", text)
+                phone_m = re.search(r"(?:\+\d{1,3}[\s\-]?)?(?:\(?\d{3}\)?[\s\-]?\d{3}[\s\-]?\d{4})", text)
+                contact_parts = []
+                if email_m:
+                    contact_parts.append(email_m.group(0))
+                if phone_m:
+                    contact_parts.append(phone_m.group(0))
+                contact_str = ", ".join(contact_parts) if contact_parts else "Not found in public source"
+                claims.append(
+                    RawFactClaim(
+                        category="buyer",
+                        field_name="buyer",
+                        value={
+                            "company_name": comp_name,
+                            "country": "Not found",
+                            "signal": "confirmed_purchase" if is_confirmed else "machine_service",
+                            "machines_linked": [f"Contact: {contact_str}"],
+                        },
+                        evidence=_ev("company", ctx),
+                    )
+                )
+        return claims
+
+
+def get_provider(name: str) -> ResearchProvider:
+    if name.lower() == "live":
+        return LiveResearchProvider()
+    return DemoResearchProvider()

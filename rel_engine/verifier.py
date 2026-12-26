@@ -1,0 +1,343 @@
+"""Step 4 (Check): Source-backed verification gate & conflict detector."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from rel_engine.models import (
+    AlternativePart,
+    ConflictRecord,
+    ManufacturerInfo,
+    PartDetails,
+    PartResearchResult,
+    RawFactClaim,
+    SourceAuthority,
+    SupplierListing,
+    VerificationStatus,
+    VerifiedFinding,
+)
+
+AUTHORITY_WEIGHTS = {
+    SourceAuthority.OFFICIAL_OEM: 3,
+    SourceAuthority.AUTHORIZED_DISTRIBUTOR: 2,
+    SourceAuthority.RESELLER: 1,
+    SourceAuthority.MARKETPLACE: 1,
+    SourceAuthority.PUBLIC: 1,
+}
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip().lower())
+
+
+def verify_claims(
+    part_number: str,
+    original_description: str,
+    raw_claims: list[RawFactClaim],
+    fetched_pages: dict[str, str],
+) -> tuple[list[VerifiedFinding], list[VerifiedFinding], list[ConflictRecord]]:
+    """
+    Check every extracted claim against its source page.
+    Facts without proof in the fetched page are rejected.
+    Disagreements on single-valued fields are flagged as conflicts.
+    """
+    verified: list[VerifiedFinding] = []
+    rejected: list[VerifiedFinding] = []
+
+    for idx, claim in enumerate(raw_claims, start=1):
+        fid = f"F-{idx:03d}"
+        url = claim.evidence.source_url
+        snippet = claim.evidence.snippet.strip()
+        page_text = fetched_pages.get(url)
+
+        if not url or not snippet:
+            rejected.append(
+                VerifiedFinding(
+                    finding_id=fid,
+                    part_number=part_number,
+                    category=claim.category,
+                    field_name=claim.field_name,
+                    value=claim.value,
+                    evidence=claim.evidence,
+                    status=VerificationStatus.REJECTED,
+                    rejection_reason="Missing source URL or evidence snippet.",
+                )
+            )
+            continue
+
+        if page_text is None:
+            rejected.append(
+                VerifiedFinding(
+                    finding_id=fid,
+                    part_number=part_number,
+                    category=claim.category,
+                    field_name=claim.field_name,
+                    value=claim.value,
+                    evidence=claim.evidence,
+                    status=VerificationStatus.REJECTED,
+                    rejection_reason="Source page could not be fetched or verified.",
+                )
+            )
+            continue
+
+        if _norm(snippet) not in _norm(page_text):
+            rejected.append(
+                VerifiedFinding(
+                    finding_id=fid,
+                    part_number=part_number,
+                    category=claim.category,
+                    field_name=claim.field_name,
+                    value=claim.value,
+                    evidence=claim.evidence,
+                    status=VerificationStatus.REJECTED,
+                    rejection_reason="Evidence snippet not found on source page (rejected).",
+                )
+            )
+            continue
+
+        init_status = (
+            VerificationStatus.CORROBORATED
+            if claim.evidence.authority_tier in (SourceAuthority.RESELLER, SourceAuthority.MARKETPLACE)
+            else VerificationStatus.VERIFIED
+        )
+        verified.append(
+            VerifiedFinding(
+                finding_id=fid,
+                part_number=part_number,
+                category=claim.category,
+                field_name=claim.field_name,
+                value=claim.value,
+                evidence=claim.evidence,
+                status=init_status,
+            )
+        )
+
+    conflicts = _detect_conflicts(part_number, verified)
+    return verified, rejected, conflicts
+
+
+def _detect_conflicts(
+    part_number: str, verified: list[VerifiedFinding]
+) -> list[ConflictRecord]:
+    """Detect disagreements across verified sources for single-value fields and key specs."""
+    single_value_fields = ("in_production", "manufacturer")
+    by_field: dict[str, list[VerifiedFinding]] = {}
+    for f in verified:
+        if f.field_name in single_value_fields:
+            by_field.setdefault(f.field_name, []).append(f)
+
+    conflicts: list[ConflictRecord] = []
+    for field_name, items in by_field.items():
+        distinct_vals = {str(i.value).strip().lower() for i in items}
+        if len(distinct_vals) > 1:
+            for item in items:
+                item.status = VerificationStatus.CONFLICT
+            conflicts.append(
+                ConflictRecord(
+                    part_number=part_number,
+                    field_name=field_name,
+                    claims=items,
+                    note=f"Sources disagree on '{field_name}'; showing all {len(items)} verified claims.",
+                )
+            )
+
+    # Detect key typed specification conflicts (capacity vs capacity, voltage vs voltage)
+    spec_claims = [f for f in verified if f.category == "part_detail" and f.field_name == "specifications"]
+    if len(spec_claims) > 1:
+        cap_map: dict[str, list[VerifiedFinding]] = {}
+        volt_map: dict[str, list[VerifiedFinding]] = {}
+        for sc in spec_claims:
+            s_val = str(sc.value)
+            for m in re.findall(r"\b(\d+(?:\.\d+)?\s?(?:GB|TB|MB))\b", s_val, re.IGNORECASE):
+                norm_cap = re.sub(r"\s+", "", m.upper())
+                cap_map.setdefault(norm_cap, []).append(sc)
+            # Strip JEDEC memory speed codes like PC4-2666V-L so '2666V' is never misread as Voltage
+            s_clean = re.sub(r"\bPC\d-\d{3,4}[A-Z]?(?:-[A-Z0-9]+)?\b", "", s_val, flags=re.IGNORECASE)
+            for m in re.findall(r"\b(\d+(?:\.\d+)?\s?V(?:DC|AC)?)\b", s_clean, re.IGNORECASE):
+                num_v = float(re.sub(r"[^0-9.]", "", m))
+                if 0 < num_v <= 600:
+                    norm_v = re.sub(r"\s+", "", m.upper())
+                    volt_map.setdefault(norm_v, []).append(sc)
+
+        for label, group_map in (("capacity", cap_map), ("voltage", volt_map)):
+            if len(group_map) > 1:
+                involved: list[VerifiedFinding] = []
+                for lst in group_map.values():
+                    for item in lst:
+                        item.status = VerificationStatus.CONFLICT
+                        if item not in involved:
+                            involved.append(item)
+                conflicts.append(
+                    ConflictRecord(
+                        part_number=part_number,
+                        field_name=f"specifications ({label})",
+                        claims=involved,
+                        note=f"Sources disagree on {label}: {', '.join(sorted(group_map.keys()))}.",
+                    )
+                )
+
+    return conflicts
+
+
+def build_part_result(
+    part_number: str,
+    original_description: str,
+    verified: list[VerifiedFinding],
+    rejected: list[VerifiedFinding],
+    conflicts: list[ConflictRecord],
+) -> PartResearchResult:
+    """Assemble a PartResearchResult from verified findings, defaulting missing fields to 'Not found'."""
+    details = PartDetails()
+    manufacturer = ManufacturerInfo()
+    matching_numbers: list[str] = []
+    compatible_manufacturers: list[str] = []
+    suppliers: list[SupplierListing] = []
+    machines: list[str] = []
+    alternatives: list[AlternativePart] = []
+
+    detail_urls: list[str] = []
+    # Track authority-weighted, domain-deduplicated votes for OEM manufacturer
+    mfg_domain_votes: dict[str, tuple[str, int, ManufacturerInfo]] = {}
+    product_name_candidates: list[tuple[int, str]] = []
+    seen_suppliers: dict[tuple[str, str], SupplierListing] = {}
+    unique_urls: set[str] = set()
+    independent_domains: set[str] = set()
+    unique_domain_confirmations: set[tuple[str, str, str]] = set()
+
+    for f in verified:
+        if f.evidence.source_url:
+            unique_urls.add(f.evidence.source_url)
+        domain_key = f.evidence.source_domain or f.evidence.source_url
+        if domain_key:
+            independent_domains.add(domain_key)
+            unique_domain_confirmations.add((domain_key, f.category, f.field_name))
+
+        if f.category == "part_detail":
+            if f.evidence.source_url not in detail_urls:
+                detail_urls.append(f.evidence.source_url)
+            if f.field_name == "product_name":
+                p_val = str(f.value).strip()
+                score = AUTHORITY_WEIGHTS.get(f.evidence.authority_tier, 1) * 10
+                low_p = p_val.lower()
+                generic_titles = ("spare parts", "product details", "overview", "support", "home", "search")
+                if low_p in generic_titles or len(p_val) < 15:
+                    score -= 35
+                if any(tok in low_p for tok in ("-am", "addon", "integral", "axiom", "shop ")):
+                    score -= 15
+                if any(tok in low_p for tok in ("hpe", "siemens", "dell", "skf")):
+                    score += 5
+                product_name_candidates.append((score, p_val))
+            elif f.field_name == "part_type" and details.part_type == "Not found":
+                details.part_type = str(f.value)
+            elif f.field_name == "specifications" and details.specifications == "Not found":
+                details.specifications = str(f.value)
+            elif f.field_name == "uses" and details.uses == "Not found":
+                details.uses = str(f.value)
+            elif f.field_name == "in_production":
+                if details.in_production == "Not found":
+                    details.in_production = str(f.value)
+                elif str(f.value) not in details.in_production:
+                    details.in_production = f"{details.in_production} / {f.value} (CONFLICT)"
+
+        elif f.category == "matching_number":
+            val = str(f.value).strip()
+            if val and val not in matching_numbers:
+                matching_numbers.append(val)
+
+        elif f.category == "compatible_manufacturer":
+            val = str(f.value).strip()
+            if val and val not in compatible_manufacturers:
+                compatible_manufacturers.append(val)
+
+        elif f.category == "manufacturer" and isinstance(f.value, dict):
+            name = f.value.get("name", "Not found")
+            weight = AUTHORITY_WEIGHTS.get(f.evidence.authority_tier, 1)
+            info = ManufacturerInfo(
+                name=name,
+                country=f.value.get("country", "Not found"),
+                website=f.value.get("website", "Not found"),
+                source_url=f.evidence.source_url,
+            )
+            vote_key = f"{name}|{domain_key}"
+            if vote_key not in mfg_domain_votes or weight > mfg_domain_votes[vote_key][1]:
+                mfg_domain_votes[vote_key] = (name, weight, info)
+
+        elif f.category == "supplier" and isinstance(f.value, dict):
+            s_name = f.value.get("supplier_name", "Not found")
+            s_cond = f.value.get("condition", "Not found")
+            s_price = f.value.get("asking_price", "Not found")
+            s_stock = f.value.get("stock", "Not found")
+            dedup_key = (domain_key or s_name, s_cond)
+            listing = SupplierListing(
+                supplier_name=s_name,
+                country=f.value.get("country", "Not found"),
+                asking_price=s_price,
+                condition=s_cond,
+                stock=s_stock,
+                date_checked=f.evidence.fetched_at,
+                source_url=f.evidence.source_url,
+            )
+            existing = seen_suppliers.get(dedup_key)
+            if existing is None:
+                seen_suppliers[dedup_key] = listing
+            else:
+                # Prefer listing with a valid price & stock over unavailable
+                if existing.asking_price == "Price unavailable" and s_price != "Price unavailable":
+                    seen_suppliers[dedup_key] = listing
+                elif existing.stock == "Not found" and s_stock != "Not found":
+                    existing.stock = s_stock
+
+        elif f.category == "machine":
+            val = str(f.value).strip()
+            if val and val not in machines:
+                machines.append(val)
+
+        elif f.category == "alternative" and isinstance(f.value, dict):
+            alternatives.append(
+                AlternativePart(
+                    part_number=f.value.get("part_number", "Not found"),
+                    manufacturer=f.value.get("manufacturer", "Not found"),
+                    reason=f.value.get("reason", "Not found"),
+                    source_url=f.evidence.source_url,
+                )
+            )
+
+    if product_name_candidates:
+        details.product_name = max(product_name_candidates, key=lambda x: x[0])[1]
+
+    suppliers = list(seen_suppliers.values())
+
+    if mfg_domain_votes:
+        totals: dict[str, tuple[int, ManufacturerInfo]] = {}
+        for name, weight, info in mfg_domain_votes.values():
+            prev_score, prev_info = totals.get(name, (0, info))
+            totals[name] = (prev_score + weight, prev_info)
+        manufacturer = max(totals.values(), key=lambda x: x[0])[1]
+
+    # Annotate specifications if a spec conflict was detected
+    spec_conflicts = [c for c in conflicts if c.field_name.startswith("specifications")]
+    if spec_conflicts and details.specifications != "Not found":
+        notes = "; ".join(c.note for c in spec_conflicts)
+        details.specifications = f"{details.specifications} (CONFLICT: {notes})"
+
+    details.source_urls = detail_urls
+
+    return PartResearchResult(
+        part_number=part_number,
+        original_description=original_description,
+        status="completed",
+        details=details,
+        matching_numbers=matching_numbers,
+        manufacturer=manufacturer,
+        compatible_manufacturers=compatible_manufacturers,
+        suppliers=suppliers,
+        machines=machines,
+        alternatives=alternatives,
+        conflicts=conflicts,
+        findings=verified,
+        rejected_claims=rejected,
+        unique_urls_count=len(unique_urls),
+        independent_sources_count=len(independent_domains),
+        independent_confirmations_count=len(unique_domain_confirmations),
+    )
