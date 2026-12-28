@@ -1,6 +1,6 @@
 .env
 .rel_engine/
-reports/
+
 __pycache__/
 *.pyc
 .pytest_cache/

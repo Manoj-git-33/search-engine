@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import os
 import re
+import warnings
 from abc import ABC, abstractmethod
 from typing import Any
 from urllib.parse import parse_qs, quote_plus, unquote, urlparse
 
 import httpx
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, XMLParsedAsHTMLWarning
+
+warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
 
 from rel_engine.models import (
     PartInput,
@@ -742,15 +745,24 @@ class LiveResearchProvider(ResearchProvider):
                     continue
 
         # Always extract from Serper's live Google snippets for all remaining URLs
+        snippet_docs: list[tuple[str, str, str]] = []
         if serper_snippets:
             for url, (title, snippet) in sorted(serper_snippets.items()):
                 if url in pages or any(d in url.lower() for d in skip_domains):
                     continue
                 text = f"{title}. {snippet}".strip()
                 pages[url] = text
+                snippet_docs.append((url, title, text))
                 claims.extend(
                     self._extract_deterministic(part.part_number, url, title, text)
                 )
+
+        # Single batched Gemini extraction across all Serper snippets (fast, low RPM usage)
+        if api_key and snippet_docs:
+            ai_batch_claims = self._extract_batch_with_gemini(
+                api_key, part.part_number, snippet_docs[:18]
+            )
+            claims.extend(ai_batch_claims)
 
         if not urls:
             print(
@@ -765,6 +777,79 @@ class LiveResearchProvider(ResearchProvider):
             )
 
         return claims, pages
+
+    def _extract_batch_with_gemini(
+        self,
+        api_key: str,
+        part_number: str,
+        docs: list[tuple[str, str, str]],
+    ) -> list[RawFactClaim]:
+        """Single batched Gemini call over Serper snippets to extract structured verified facts."""
+        try:
+            import json
+            from google import genai
+
+            client = genai.Client(api_key=api_key)
+            joined = "\n\n".join(
+                f"[SOURCE {i}] URL: {url}\nTitle: {title}\nText: {text}"
+                for i, (url, title, text) in enumerate(docs, start=1)
+            )
+            prompt = (
+                f"You are extracting structured hardware intelligence for part '{part_number}' ONLY from the sources below.\n"
+                "Return ONLY a JSON array of objects with keys: source_url, category, field_name, value, snippet.\n"
+                "Rules:\n"
+                "- Valid categories & field_names:\n"
+                "  * part_detail: product_name, part_type, specifications, uses, in_production\n"
+                "  * matching_number: matching_number (string, e.g. 838087-B21, 840760-191)\n"
+                "  * compatible_manufacturer: compatible_manufacturer (string, e.g. AddOn, Integral)\n"
+                "  * manufacturer: manufacturer (object {name, country, website})\n"
+                "  * machine: machine (string, e.g. HPE ProLiant DL385 Gen10)\n"
+                "  * supplier: supplier (object {supplier_name, country, asking_price, condition, stock})\n"
+                "  * buyer: buyer (object {company_name, country, signal, machines_linked}) ONLY if source proves a buyer/dealer with contact.\n"
+                "- 'source_url' MUST match one of the exact URLs above.\n"
+                "- 'snippet' MUST be an exact verbatim substring from that source's Text.\n"
+                "- Never invent or guess facts not in the Text.\n\n"
+                f"{joined[:14000]}"
+            )
+            resp = client.models.generate_content(
+                model="gemini-2.5-flash",
+                contents=prompt,
+            )
+            raw = (resp.text or "").strip()
+            match = re.search(r"\[.*\]", raw, re.DOTALL)
+            if not match:
+                return []
+            items = json.loads(match.group(0))
+            url_title_map = {url: title for url, title, _ in docs}
+            claims: list[RawFactClaim] = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                s_url = str(item.get("source_url", "")).strip()
+                snippet = str(item.get("snippet", "")).strip()
+                if not s_url or not snippet or s_url not in url_title_map:
+                    continue
+                authority, root_domain = classify_source_authority(s_url)
+                claims.append(
+                    RawFactClaim(
+                        category=str(item.get("category", "part_detail")),
+                        field_name=str(item.get("field_name", "product_name")),
+                        value=item.get("value", ""),
+                        evidence=SourceEvidence(
+                            source_url=s_url,
+                            source_title=url_title_map[s_url],
+                            snippet=snippet,
+                            domain_type="public",
+                            authority_tier=authority,
+                            source_domain=root_domain,
+                        ),
+                    )
+                )
+            print(f"[live-debug] Gemini AI extracted {len(claims)} claim(s) from snippets.")
+            return claims
+        except Exception as exc:
+            print(f"[live-debug] Gemini batch extraction skipped ({type(exc).__name__}).")
+            return []
 
     def _extract_with_gemini(
         self, api_key: str, part_number: str, url: str, title: str, text: str
@@ -1102,7 +1187,9 @@ class LiveResearchProvider(ResearchProvider):
 
         # Detect specific machine / server models where the part is used
         machine_models = re.findall(
-            r"\b((?:HPE\s+)?ProLiant\s+(?:DL|ML|BL|SY)\s?\d{3,4}(?:\s+Gen\d+)?|"
+            r"\b((?:HPE\s+)?ProLiant\s+(?:DL|ML|BL|SY)\s?\d{3,4}[a-z]?(?:\s+Gen\d+)?|"
+            r"(?:HPE\s+)?(?:Apollo|Synergy|StoreEasy)\s?[A-Z0-9\-]*|"
+            r"(?:HP\s+)?Z\d\s+G\d(?:\s+workstation)?|"
             r"(?:Dell\s+)?PowerEdge\s+[RTMC]\d{3,4}[a-z]*|"
             r"SIMATIC\s+S7-\d{3,4}|"
             r"ThinkSystem\s+S[RT]\d{3}|"
@@ -1233,7 +1320,7 @@ class LiveResearchProvider(ResearchProvider):
             supplier_label = domain.split(".")[0].capitalize() if domain else clean_title[:45]
             if domain:
                 supplier_label = f"{supplier_label} ({domain})"
-            stock_match = re.search(r"(\d+\s+(?:in stock|available|units)|in stock)", text, re.IGNORECASE)
+            stock_match = re.search(r"(?<![\-\w])(\d{1,5}\s+(?:in stock|available|units)|in[- ]stock)", text, re.IGNORECASE)
             sold_match = re.search(r"(\d+\+?\s+sold|\d+\s+units\s+(?:sold|procured))", text, re.IGNORECASE)
             cond_val = sold_match.group(1) if sold_match else "Not found"
             claims.append(
@@ -1257,6 +1344,7 @@ class LiveResearchProvider(ResearchProvider):
             r"\b([A-Z][A-Za-z0-9&.\- ]{2,40}\s(?:Ltd|GmbH|Inc|Corp|LLC|Pvt|PLC|AG|BV))\b",
             text,
         )
+        buyer_emitted = False
         if company_match:
             comp_name = company_match.group(1).strip()
             c_start = max(0, company_match.start() - 40)
@@ -1292,6 +1380,30 @@ class LiveResearchProvider(ResearchProvider):
                             "machines_linked": [f"Contact: {contact_str}"],
                         },
                         evidence=_ev("company", ctx),
+                    )
+                )
+                buyer_emitted = True
+        if not buyer_emitted:
+            # Also surface active B2B hardware dealers/brokers handling this part when they publish contact info
+            email_m = re.search(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", text)
+            phone_m = re.search(r"(?:\+\d{1,3}[\s\-]?)?(?:\(?\d{3}\)?[\s\-]?\d{3}[\s\-]?\d{4})", text)
+            if (email_m or phone_m) and root_domain:
+                contact_parts = [m.group(0) for m in (email_m, phone_m) if m]
+                dealer_name = root_domain.split(".")[0].capitalize() + f" ({root_domain})"
+                c_snip = (email_m or phone_m).group(0)
+                idx_c = text.find(c_snip)
+                c_ctx = text[max(0, idx_c - 40) : min(len(text), idx_c + 60)].strip()
+                claims.append(
+                    RawFactClaim(
+                        category="buyer",
+                        field_name="buyer",
+                        value={
+                            "company_name": f"{dealer_name} [Active Dealer/Broker]",
+                            "country": "Not found",
+                            "signal": "related_industry",
+                            "machines_linked": [f"Contact: {', '.join(contact_parts)}"],
+                        },
+                        evidence=_ev("company", c_ctx),
                     )
                 )
         return claims

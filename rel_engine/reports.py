@@ -370,7 +370,11 @@ def export_excel(
             cost_val = "Restricted (Admin only)"
             sales_val = "Restricted (Admin only)"
         else:
-            cost_val = f"{prices[0][1]} (Lowest public - {prices[0][2]})" if prices else "Not found"
+            if prices:
+                cost_lines = [f"{sup}: {raw_p}" for _, raw_p, sup in prices]
+                cost_val = "\n".join(cost_lines)
+            else:
+                cost_val = "Not found"
             sold_notes = [
                 f"{s.condition} @ {s.asking_price} ({s.supplier_name})"
                 for s in r.suppliers
@@ -379,11 +383,17 @@ def export_excel(
             if sold_notes:
                 sales_val = " | ".join(sold_notes)
             elif prices:
-                sales_val = f"Units sold: Not publicly disclosed (Asking range: {prices[0][1]} - {prices[-1][1]})"
+                active_lines = [f"{sup}: {raw_p}" for _, raw_p, sup in prices[:5]]
+                sales_val = "Unit sales volume: Not published by OEM\nActive selling listings:\n" + "\n".join(active_lines)
             else:
-                sales_val = "Not publicly disclosed"
+                sales_val = "Unit sales volume: Not published by OEM"
 
-        desc_val = r.details.product_name if r.details.product_name != "Not found" else (r.original_description or "Not found")
+        base_name = r.details.product_name if r.details.product_name != "Not found" else (r.original_description or "Not found")
+        specs = r.details.specifications if r.details.specifications != "Not found" else ""
+        if specs and specs.lower() not in base_name.lower():
+            desc_val = f"{base_name}\nSpecs: {specs}"
+        else:
+            desc_val = base_name
         alt_parts = [a.part_number for a in r.alternatives] + r.matching_numbers
         alt_str = ", ".join(dict.fromkeys(alt_parts)) if alt_parts else "Not found"
         mfg_parts = r.compatible_manufacturers or r.matching_numbers
@@ -403,7 +413,13 @@ def export_excel(
                 f"{next((m for m in b.machines_linked if m.startswith('Contact:')), 'Contact: Not found')} - {b.source_url})"
                 for b in r.buyers[:10]
             ]
-            buyers_str = " | ".join(buyer_lines)
+            buyers_str = "\n".join(buyer_lines)
+        elif r.suppliers:
+            dealer_lines = [f"{s.supplier_name} (Source: {s.source_url})" for s in r.suppliers[:10]]
+            buyers_str = (
+                "Private End-Buyers: Not publicly disclosed\n"
+                "Active Dealers/Brokers handling this part:\n" + "\n".join(dealer_lines)
+            )
         else:
             buyers_str = "Not found (Insufficient public buyer/contact evidence)"
 
@@ -425,13 +441,17 @@ def export_excel(
             buyers_str,
             regional_sales_str,
         ]
-        # Auto-fit row height so wrapped text is never clipped
+        # Auto-fit row height so wrapped text (and multi-line rates) is never clipped
         max_lines = 1
         for val, col_w in zip(row_values, rel_widths):
             s_val = str(val)
-            lines = max(1, (len(s_val) + max(1, col_w - 3)) // max(1, col_w - 2))
+            explicit_lines = s_val.split("\n")
+            lines = sum(
+                max(1, (len(line) + max(1, col_w - 3)) // max(1, col_w - 2))
+                for line in explicit_lines
+            )
             max_lines = max(max_lines, lines)
-        ws_rel.set_row(idx, min(160, max(36, max_lines * 16 + 10)))
+        ws_rel.set_row(idx, min(260, max(36, max_lines * 16 + 10)))
         for col_i, val in enumerate(row_values):
             fmt_to_use = center_fmt if col_i == 0 else row_fmt
             ws_rel.write(idx, col_i, val, fmt_to_use)

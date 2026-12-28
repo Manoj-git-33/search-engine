@@ -223,10 +223,14 @@ def build_part_result(
                 generic_titles = ("spare parts", "product details", "overview", "support", "home", "search")
                 if low_p in generic_titles or len(p_val) < 15:
                     score -= 35
-                if any(tok in low_p for tok in ("-am", "addon", "integral", "axiom", "shop ")):
-                    score -= 15
-                if any(tok in low_p for tok in ("hpe", "siemens", "dell", "skf")):
+                if any(tok in low_p for tok in ("-am", "addon", "integral", "axiom", "shop ", "replacement for", "compatible")):
+                    score -= 20
+                if part_number.lower() in low_p:
+                    score += 12
+                if any(tok in low_p for tok in ("hpe", "hewlett", "siemens", "dell", "skf")):
                     score += 5
+                if any(tok in low_p for tok in ("gb", "tb", "ddr", "lrdimm", "rdimm", "ssd", "nvme", "cpu", "plc", "bearing")):
+                    score += 10
                 product_name_candidates.append((score, p_val))
             elif f.field_name == "part_type" and details.part_type == "Not found":
                 details.part_type = str(f.value)
@@ -251,12 +255,12 @@ def build_part_result(
                 compatible_manufacturers.append(val)
 
         elif f.category == "manufacturer" and isinstance(f.value, dict):
-            name = f.value.get("name", "Not found")
+            name = str(f.value.get("name") or "Not found")
             weight = AUTHORITY_WEIGHTS.get(f.evidence.authority_tier, 1)
             info = ManufacturerInfo(
                 name=name,
-                country=f.value.get("country", "Not found"),
-                website=f.value.get("website", "Not found"),
+                country=str(f.value.get("country") or "Not found"),
+                website=str(f.value.get("website") or "Not found"),
                 source_url=f.evidence.source_url,
             )
             vote_key = f"{name}|{domain_key}"
@@ -264,14 +268,14 @@ def build_part_result(
                 mfg_domain_votes[vote_key] = (name, weight, info)
 
         elif f.category == "supplier" and isinstance(f.value, dict):
-            s_name = f.value.get("supplier_name", "Not found")
-            s_cond = f.value.get("condition", "Not found")
-            s_price = f.value.get("asking_price", "Not found")
-            s_stock = f.value.get("stock", "Not found")
+            s_name = str(f.value.get("supplier_name") or domain_key or "Not found")
+            s_cond = str(f.value.get("condition") or "Not found")
+            s_price = str(f.value.get("asking_price") or "Price unavailable")
+            s_stock = str(f.value.get("stock") or "Not found")
             dedup_key = (domain_key or s_name, s_cond)
             listing = SupplierListing(
                 supplier_name=s_name,
-                country=f.value.get("country", "Not found"),
+                country=str(f.value.get("country") or "Not found"),
                 asking_price=s_price,
                 condition=s_cond,
                 stock=s_stock,
@@ -296,9 +300,9 @@ def build_part_result(
         elif f.category == "alternative" and isinstance(f.value, dict):
             alternatives.append(
                 AlternativePart(
-                    part_number=f.value.get("part_number", "Not found"),
-                    manufacturer=f.value.get("manufacturer", "Not found"),
-                    reason=f.value.get("reason", "Not found"),
+                    part_number=str(f.value.get("part_number") or "Not found"),
+                    manufacturer=str(f.value.get("manufacturer") or "Not found"),
+                    reason=str(f.value.get("reason") or "Not found"),
                     source_url=f.evidence.source_url,
                 )
             )

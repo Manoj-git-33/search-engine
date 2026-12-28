@@ -21,10 +21,10 @@ def score_and_classify_buyers(
         if f.category != "buyer" or not isinstance(f.value, dict):
             continue
 
-        company = f.value.get("company_name", "Unknown Company")
-        country = f.value.get("country", "Not found")
-        signal = f.value.get("signal", "related_industry")
-        linked = list(f.value.get("machines_linked", []))
+        company = str(f.value.get("company_name") or "Unknown Company")
+        country = str(f.value.get("country") or "Not found")
+        signal = str(f.value.get("signal") or "related_industry")
+        linked = [str(x) for x in (f.value.get("machines_linked") or []) if x]
 
         if country_filter and country.upper() not in country_filter:
             continue

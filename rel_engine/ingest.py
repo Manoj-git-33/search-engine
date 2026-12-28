@@ -158,7 +158,16 @@ def ingest_file(file_path: str | Path) -> IngestResult:
     if not raw_rows:
         raise ValueError(f"Input file '{path}' is empty.")
 
-    headers = raw_rows[0]
+    # Auto-detect header row within the first 10 rows (in case of title/blank rows at top)
+    header_idx = 0
+    all_header_hints = PART_NUMBER_ALIASES + DESCRIPTION_ALIASES + ("qty", "quantity", "cost", "price")
+    for r_i, row in enumerate(raw_rows[:10]):
+        norms = [_normalize_header(c) for c in row]
+        if any(n in all_header_hints for n in norms):
+            header_idx = r_i
+            break
+
+    headers = raw_rows[header_idx]
     norm_headers = [_normalize_header(h) for h in headers]
 
     pn_idx = next((i for i, h in enumerate(norm_headers) if h in PART_NUMBER_ALIASES), None)
@@ -169,18 +178,20 @@ def ingest_file(file_path: str | Path) -> IngestResult:
     if desc_idx is None and len(headers) > 1 and pn_idx != 1:
         desc_idx = 1
 
+    qty_idx = next((i for i, h in enumerate(norm_headers) if h in ("qty", "quantity", "count")), None)
+
     sensitive_indices: dict[int, str] = {}
     for i, h in enumerate(headers):
-        if i not in (pn_idx, desc_idx) and _is_sensitive_column(h):
+        if i not in (pn_idx, desc_idx, qty_idx) and _is_sensitive_column(h):
             sensitive_indices[i] = h
 
     valid_parts: list[PartInput] = []
     issues: list[IngestIssue] = []
     seen_parts: dict[str, int] = {}
 
-    data_rows = raw_rows[1:]
+    data_rows = raw_rows[header_idx + 1 :]
     for offset, row in enumerate(data_rows):
-        row_num = offset + 2  # 1-based Excel row index
+        row_num = header_idx + offset + 2  # 1-based Excel row index
         if not any(cell.strip() for cell in row):
             continue
 
@@ -226,6 +237,8 @@ def ingest_file(file_path: str | Path) -> IngestResult:
         seen_parts[norm_pn] = row_num
 
         sensitive_extra: dict[str, Any] = {}
+        if qty_idx is not None and qty_idx < len(row) and row[qty_idx].strip():
+            sensitive_extra["QTY"] = row[qty_idx].strip()
         cost_val = None
         sales_val = None
         bidder_val = None
