@@ -427,222 +427,521 @@ def build_rel_summary_rows(
     return rows
 
 
+USD_TO_EUR_RATE = 0.86
+GBP_TO_EUR_RATE = 1.17
+INR_TO_EUR_RATE = 1.0 / 91.0
+
+POTENTIAL_BUYERS_DIRECTORY: list[tuple[str, str, str, str, str, str]] = [
+    ("ServerPartDeals", "Americas (USA)", "407-331-3000", "Sales@ServerPartDeals.com (sales inbox)", "Buys servers and server components", "https://serverpartdeals.com/pages/sell-your-enterprise-servers"),
+    ("exIT Technologies", "Americas (USA)", "+1-239-596-2254", "sales@exittechnologies.com", "Server buyback", "https://exittechnologies.com/sell/servers/"),
+    ("Big Data Supply", "Americas (USA)", "(800) 905-7329", "support@BigDataSupplyInc.com", "Buys used servers", "https://bigdatasupply.com/sell-your-i-t-equipment/servers/"),
+    ("Filmar Technologies", "Americas (USA)", "+1-586-580-2524", "hello@filmar.com", "Buys used HPE servers and surplus IT", "https://filmar.com/we-buy-used-hp-hpe-proliant-servers-sell-computer-hardware/"),
+    ("ServerBuyback (Maxicom)", "Americas, Asia, Middle East", "-", "purchase@serverbuyback.com", "Buys enterprise SSD/HDD in bulk", "https://serverbuyback.com/storage-buyback"),
+    ("Flagship Technologies", "Americas (USA)", "800-416-8900", "-", "Buys used server equipment", "https://store.flagshiptech.com/sell-us-your-server-equipment/"),
+    ("WeBuyBackElectronics", "Americas (USA)", "+1 689-344-5709", "-", "Bulk server buyback", "https://webuybackelectronics.com/sell-servers/"),
+    ("server-parts.eu", "Europe (Hungary)", "-", "Use contact form on website", "Buys servers, storage, memory and parts", "https://www.server-parts.eu/"),
+    ("VSTL (Value Smart Trading)", "Asia (Hong Kong)", "+852 8199 9218", "contact@vstl.hk", "Buys excess and pulled SSDs", "https://vstl.hk/sell-your-ssd-inventory/"),
+    ("Maxicom Singapore", "Asia (Singapore)", "+65 9747 6071 (WhatsApp)", "-", "SSD / HDD buyback", "https://www.maxicom.sg/ssd-hdd-buyback-in-singapore/"),
+]
+
+
+def _parse_numeric(raw_val: object) -> Optional[float]:
+    if raw_val is None:
+        return None
+    s = str(raw_val).strip()
+    if not s or s.lower() in {"not found", "not confirmed", "none", "nan", "-"}:
+        return None
+    m = re.search(r"(\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)", s)
+    if not m:
+        return None
+    try:
+        return float(m.group(1).replace(",", ""))
+    except ValueError:
+        return None
+
+
+def _price_to_eur(raw_price: str) -> Optional[float]:
+    if not raw_price:
+        return None
+    m = re.search(
+        r"(USD|EUR|GBP|INR|US\$|\$|€|£|₹)\s?(\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)",
+        str(raw_price),
+    )
+    if not m:
+        return None
+    cur, num_s = m.group(1), m.group(2)
+    try:
+        val = float(num_s.replace(",", ""))
+    except ValueError:
+        return None
+    if val <= 0:
+        return None
+    if cur in ("€", "EUR"):
+        eur = val
+    elif cur in ("£", "GBP"):
+        eur = val * GBP_TO_EUR_RATE
+    elif cur in ("₹", "INR"):
+        eur = val * INR_TO_EUR_RATE
+    else:
+        eur = val * USD_TO_EUR_RATE
+    return round(eur, 2)
+
+
+def _lowest_resale_eur(result: PartResearchResult) -> Optional[float]:
+    """Return lowest plausible market resale asking price converted to EUR."""
+    candidates: list[float] = []
+    for s in result.suppliers:
+        eur = _price_to_eur(s.asking_price or "")
+        if eur is not None and eur >= 10.0:
+            candidates.append(eur)
+    if not candidates:
+        for a in result.alternatives:
+            eur = _price_to_eur(a.reason or "")
+            if eur is not None and eur >= 10.0:
+                candidates.append(eur)
+    return min(candidates) if candidates else None
+
+
+def _split_alt_numbers(result: PartResearchResult) -> tuple[str, str]:
+    """Separate Alternative HP/product numbers from relevant OEM manufacturing part numbers."""
+    hp_alts: list[str] = []
+    mfg_parts: list[str] = []
+    for num in result.matching_numbers:
+        nu = num.strip()
+        if not nu:
+            continue
+        if re.search(r"-(B21|001|S21|K21|L21|191|591|X21)$", nu, re.IGNORECASE):
+            if nu not in hp_alts:
+                hp_alts.append(nu)
+        else:
+            if nu not in mfg_parts:
+                mfg_parts.append(nu)
+    for a in result.alternatives:
+        ap = (a.part_number or "").strip()
+        if not ap or ap.lower() == "not found":
+            continue
+        if re.search(r"\b[A-Z0-9]{4,8}-(?:B21|001|S21|K21|L21|X21)\b", ap, re.IGNORECASE):
+            m = re.search(r"\b([A-Z0-9]{4,8}-(?:B21|001|S21|K21|L21|X21))\b", ap, re.IGNORECASE)
+            if m and m.group(1).upper() not in hp_alts:
+                hp_alts.append(m.group(1).upper())
+    return (
+        ", ".join(hp_alts[:4]) if hp_alts else "Not confirmed",
+        ", ".join(mfg_parts[:4]) if mfg_parts else "Not confirmed",
+    )
+
+
+def _format_where_used(result: PartResearchResult) -> str:
+    parts: list[str] = []
+    if result.machines:
+        parts.extend(m.strip() for m in result.machines if m and m.strip() and m.strip().lower() != "not found")
+    uses = (result.details.uses or "").strip()
+    if uses and uses.lower() != "not found" and not parts:
+        parts.append(uses[:120])
+    if parts:
+        return ", ".join(dict.fromkeys(parts))[:180]
+    desc = (result.original_description or "").lower()
+    if "lff" in desc or "3.5" in desc:
+        return "Server 3.5in bays (from description)"
+    if "sff" in desc or "2.5" in desc:
+        return "Server 2.5in bays (from description)"
+    return "Not confirmed"
+
+
+def _extract_qty_cost_sales(
+    result: PartResearchResult, storage: Optional["Storage"], show_sensitive: bool
+) -> tuple[Optional[float], Optional[float], Optional[float]]:
+    if not (show_sensitive and storage is not None):
+        return None, None, None
+    sens = storage.get_sensitive(result.part_number)
+    if sens is None:
+        return None, None, None
+    qty_val: Optional[float] = None
+    for k, v in (sens.extra or {}).items():
+        if re.search(r"\b(qty|quantity|stock|units|count)\b", str(k), re.IGNORECASE):
+            qty_val = _parse_numeric(v)
+            if qty_val is not None:
+                break
+    cost_val = _parse_numeric(sens.cost)
+    sales_val = _parse_numeric(sens.sales)
+    return qty_val, cost_val, sales_val
+
+
 def export_excel(
     results: list[PartResearchResult],
     output_path: str | Path,
     storage: Optional["Storage"] = None,
     show_sensitive: bool = False,
 ) -> Path:
-    """Export REL Summary (13 requested columns) plus detailed Parts, Suppliers, Buyers, Market View, Alternatives, and Conflicts sheets."""
+    """Export Excel report in the exact 2-sheet REL Group format: Parts Report + Potential Buyers."""
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     wb = xlsxwriter.Workbook(str(out), {"strings_to_urls": False})
+
     header_fmt = wb.add_format({
         "bold": True,
-        "bg_color": "#1F4E78",
+        "bg_color": "#0B3C5D",
         "font_color": "#FFFFFF",
         "text_wrap": True,
         "valign": "vcenter",
         "align": "center",
         "border": 1,
+        "border_color": "#CBD5E1",
+        "font_size": 10,
+    })
+    sub_header_fmt = wb.add_format({
+        "bold": True,
+        "bg_color": "#126087",
+        "font_color": "#FFFFFF",
+        "text_wrap": True,
+        "valign": "vcenter",
+        "align": "center",
+        "border": 1,
+        "border_color": "#CBD5E1",
+        "font_size": 9,
     })
     cell_fmt = wb.add_format({
         "text_wrap": True,
-        "valign": "top",
+        "valign": "vcenter",
         "border": 1,
+        "border_color": "#CBD5E1",
+        "font_size": 9.5,
     })
     alt_cell_fmt = wb.add_format({
         "text_wrap": True,
-        "valign": "top",
+        "valign": "vcenter",
         "border": 1,
+        "border_color": "#CBD5E1",
         "bg_color": "#F4F7FA",
+        "font_size": 9.5,
     })
     center_fmt = wb.add_format({
         "text_wrap": True,
-        "valign": "top",
+        "valign": "vcenter",
         "align": "center",
         "border": 1,
+        "border_color": "#CBD5E1",
+        "font_size": 9.5,
+    })
+    alt_center_fmt = wb.add_format({
+        "text_wrap": True,
+        "valign": "vcenter",
+        "align": "center",
+        "border": 1,
+        "border_color": "#CBD5E1",
+        "bg_color": "#F4F7FA",
+        "font_size": 9.5,
+    })
+    num_fmt = wb.add_format({
+        "num_format": "#,##0.00",
+        "valign": "vcenter",
+        "align": "right",
+        "border": 1,
+        "border_color": "#CBD5E1",
+        "font_size": 9.5,
+    })
+    alt_num_fmt = wb.add_format({
+        "num_format": "#,##0.00",
+        "valign": "vcenter",
+        "align": "right",
+        "border": 1,
+        "border_color": "#CBD5E1",
+        "bg_color": "#F4F7FA",
+        "font_size": 9.5,
+    })
+    qty_fmt = wb.add_format({
+        "num_format": "#,##0",
+        "valign": "vcenter",
+        "align": "center",
+        "border": 1,
+        "border_color": "#CBD5E1",
+        "font_size": 9.5,
+    })
+    alt_qty_fmt = wb.add_format({
+        "num_format": "#,##0",
+        "valign": "vcenter",
+        "align": "center",
+        "border": 1,
+        "border_color": "#CBD5E1",
+        "bg_color": "#F4F7FA",
+        "font_size": 9.5,
+    })
+    yellow_fmt = wb.add_format({
+        "bg_color": "#FFF2CC",
+        "num_format": "#,##0.00",
+        "valign": "vcenter",
+        "align": "right",
+        "border": 1,
+        "border_color": "#D6B656",
+        "font_size": 9.5,
+    })
+    yellow_int_fmt = wb.add_format({
+        "bg_color": "#FFF2CC",
+        "num_format": "#,##0",
+        "valign": "vcenter",
+        "align": "center",
+        "border": 1,
+        "border_color": "#D6B656",
+        "font_size": 9.5,
+    })
+    total_fmt = wb.add_format({
+        "bold": True,
+        "bg_color": "#E2E8F0",
+        "valign": "vcenter",
+        "border": 1,
+        "border_color": "#94A3B8",
+        "font_size": 10,
+    })
+    total_qty_fmt = wb.add_format({
+        "bold": True,
+        "bg_color": "#E2E8F0",
+        "num_format": "#,##0",
+        "valign": "vcenter",
+        "align": "center",
+        "border": 1,
+        "border_color": "#94A3B8",
+        "font_size": 10,
+    })
+    note_fmt = wb.add_format({
+        "italic": True,
+        "font_color": "#475569",
+        "font_size": 9,
+        "text_wrap": True,
+        "valign": "vcenter",
+    })
+    note_rate_fmt = wb.add_format({
+        "bold": True,
+        "num_format": "0.00",
+        "font_color": "#0B3C5D",
+        "font_size": 9.5,
+        "align": "center",
+    })
+    url_fmt = wb.add_format({
+        "font_color": "#0B5394",
+        "underline": True,
+        "font_size": 9,
+        "valign": "vcenter",
+        "border": 1,
+        "border_color": "#CBD5E1",
+        "text_wrap": True,
     })
 
-    # 0. REL Summary (User's requested 13-column format)
-    ws_rel = wb.add_worksheet("REL Summary")
-    ws_rel.set_row(0, 38)
-    rel_widths = [7, 18, 36, 32, 30, 34, 28, 24, 28, 36, 26, 48, 44]
-    for col, (h, w) in enumerate(zip(REL_SUMMARY_HEADERS, rel_widths)):
-        ws_rel.set_column(col, col, w)
-        ws_rel.write(0, col, h, header_fmt)
-    summary_rows = build_rel_summary_rows(results, storage=storage, show_sensitive=show_sensitive)
-    for idx, row_values in enumerate(summary_rows, start=1):
-        row_fmt = alt_cell_fmt if idx % 2 == 0 else cell_fmt
-        # Auto-fit row height so wrapped text (and multi-line rates) is never clipped
-        max_lines = 1
-        for val, col_w in zip(row_values, rel_widths):
-            s_val = str(val)
-            explicit_lines = s_val.split("\n")
-            lines = sum(
-                max(1, (len(line) + max(1, col_w - 3)) // max(1, col_w - 2))
-                for line in explicit_lines
-            )
-            max_lines = max(max_lines, lines)
-        ws_rel.set_row(idx, min(260, max(36, max_lines * 16 + 10)))
-        for col_i, val in enumerate(row_values):
-            fmt_to_use = center_fmt if col_i == 0 else row_fmt
-            ws_rel.write(idx, col_i, val, fmt_to_use)
+    # ── Sheet 1: Parts Report (Exact 21-column two-row merged layout) ──
+    ws = wb.add_worksheet("Parts Report")
+    ws.freeze_panes(2, 3)
+    ws.set_row(0, 28)
+    ws.set_row(1, 22)
 
-    # 1. Parts
-    ws_parts = wb.add_worksheet("Parts")
-    ws_parts.freeze_panes(1, 0)
-    ws_parts.set_row(0, 32)
-    p_headers = [
-        "Part Number", "Product Name", "Type", "Specifications", "Uses",
-        "In Production", "Matching Numbers", "Manufacturer", "Mfg Country",
-        "Mfg Website", "Conflicts", "Source URLs",
+    col_widths = [
+        6,   # A: S no
+        15,  # B: Part no
+        38,  # C: Description
+        7,   # D: QTY
+        10,  # E: Cost (€)
+        12,  # F: Sales price (€)
+        24,  # G: Alternative HP part no or product no
+        24,  # H: Relevant manufacturing part
+        22,  # I: Manufacturer
+        30,  # J: Where the part is used
+        18,  # K: Market resale value (€, lowest listing)
+        28,  # L: Largest buyers (up to 10) with contact
+        10, 10, 10,  # M-O: Last 6 months
+        10, 10, 10,  # P-R: Last 3 months
+        10, 10, 10,  # S-U: Last month
     ]
-    p_widths = [18, 32, 16, 40, 34, 18, 22, 26, 14, 24, 10, 42]
-    for col, (h, w) in enumerate(zip(p_headers, p_widths)):
-        ws_parts.set_column(col, col, w)
-        ws_parts.write(0, col, h, header_fmt)
-    for row_idx, r in enumerate(results, start=1):
-        ws_parts.set_row(row_idx, 42)
-        row_fmt = alt_cell_fmt if row_idx % 2 == 0 else cell_fmt
-        for col_i, val in enumerate([
-            r.part_number,
-            r.details.product_name,
-            r.details.part_type,
-            r.details.specifications,
-            r.details.uses,
-            r.details.in_production,
-            ", ".join(r.matching_numbers) or "Not found",
-            r.manufacturer.name,
-            r.manufacturer.country,
-            r.manufacturer.website,
-            len(r.conflicts),
-            ", ".join(r.details.source_urls) or "Not found",
-        ]):
-            ws_parts.write(row_idx, col_i, val, row_fmt)
+    for col, w in enumerate(col_widths):
+        ws.set_column(col, col, w)
 
-    # 2. Suppliers
-    ws_sup = wb.add_worksheet("Suppliers")
-    ws_sup.freeze_panes(1, 0)
-    ws_sup.set_row(0, 30)
-    s_headers = ["Part Number", "Supplier", "Country", "Asking Price", "Condition", "Stock", "Date Checked", "Source URL"]
-    s_widths = [18, 28, 12, 18, 14, 16, 22, 48]
-    for col, (h, w) in enumerate(zip(s_headers, s_widths)):
-        ws_sup.set_column(col, col, w)
-        ws_sup.write(0, col, h, header_fmt)
-    s_row = 1
-    for r in results:
-        for s in r.suppliers:
-            ws_sup.set_row(s_row, 28)
-            row_fmt = alt_cell_fmt if s_row % 2 == 0 else cell_fmt
-            for col_i, val in enumerate([
-                r.part_number, s.supplier_name, s.country, s.asking_price,
-                s.condition, s.stock, s.date_checked, s.source_url,
-            ]):
-                ws_sup.write(s_row, col_i, val, row_fmt)
-            s_row += 1
+    single_headers = [
+        "S no",
+        "Part no",
+        "Description",
+        "QTY",
+        "Cost (€)",
+        "Sales price (€)",
+        "Alternative HP part no or product no",
+        "Relevant manufacturing part",
+        "Manufacturer",
+        "Where the part is used",
+        "Market resale value (€, lowest listing)",
+        "Largest buyers (up to 10) with contact",
+    ]
+    for col, h in enumerate(single_headers):
+        ws.merge_range(0, col, 1, col, h, header_fmt)
 
-    # 3. Buyers (Blueprint: Part, Company, Country, Buyer Type, Score, Reasons, Contact, Machines Linked, Proof, Source URL)
-    ws_buy = wb.add_worksheet("Buyers")
-    b_headers = ["Part Number", "Company", "Country", "Buyer Type", "Score", "Reasons", "Contact", "Machines Linked", "Proof", "Source URL"]
-    for col, h in enumerate(b_headers):
-        ws_buy.write(0, col, h, header_fmt)
-    b_row = 1
+    ws.merge_range(0, 12, 0, 14, "Total sales (units): Last 6 months", header_fmt)
+    ws.merge_range(0, 15, 0, 17, "Total sales (units): Last 3 months", header_fmt)
+    ws.merge_range(0, 18, 0, 20, "Total sales (units): Last month", header_fmt)
+    for start_col in (12, 15, 18):
+        ws.write(1, start_col, "Americas", sub_header_fmt)
+        ws.write(1, start_col + 1, "Europe", sub_header_fmt)
+        ws.write(1, start_col + 2, "Asia", sub_header_fmt)
+
+    data_start_row = 2
+    for i, r in enumerate(results):
+        row = data_start_row + i
+        is_alt = (i % 2 == 1)
+        tf = alt_cell_fmt if is_alt else cell_fmt
+        cf = alt_center_fmt if is_alt else center_fmt
+        nf = alt_num_fmt if is_alt else num_fmt
+        qf = alt_qty_fmt if is_alt else qty_fmt
+
+        qty_val, cost_val, sales_val = _extract_qty_cost_sales(r, storage, show_sensitive)
+        hp_alt, mfg_part = _split_alt_numbers(r)
+        mfg_name = r.manufacturer.name if r.manufacturer.name and r.manufacturer.name != "Not found" else "Not confirmed"
+        where_used = _format_where_used(r)
+        resale_eur = _lowest_resale_eur(r)
+
+        if r.buyers:
+            buyer_lines = []
+            for b in r.buyers[:10]:
+                contact = next(
+                    (m.replace("Contact:", "").strip() for m in b.machines_linked if m.startswith("Contact:")),
+                    "contact on site",
+                )
+                buyer_lines.append(f"{b.company_name} ({b.country}) - {contact}")
+            buyers_cell = "; ".join(buyer_lines)
+        else:
+            buyers_cell = "Not public; see Potential Buyers tab"
+
+        ws.set_row(row, 28 if len(r.original_description or "") <= 45 else 38)
+        ws.write_number(row, 0, i + 1, cf)
+        ws.write_string(row, 1, r.part_number, tf)
+        ws.write_string(row, 2, r.original_description or r.details.product_name or "Not found", tf)
+
+        if qty_val is not None:
+            ws.write_number(row, 3, qty_val, qf)
+        else:
+            ws.write_blank(row, 3, None, qf)
+
+        if cost_val is not None:
+            ws.write_number(row, 4, cost_val, nf)
+        else:
+            ws.write_blank(row, 4, None, nf)
+
+        # Yellow editable Sales price (€)
+        if sales_val is not None:
+            ws.write_number(row, 5, sales_val, yellow_fmt)
+        else:
+            ws.write_blank(row, 5, None, yellow_fmt)
+
+        ws.write_string(row, 6, hp_alt, tf)
+        ws.write_string(row, 7, mfg_part, tf)
+        ws.write_string(row, 8, mfg_name, tf)
+        ws.write_string(row, 9, where_used, tf)
+
+        if resale_eur is not None:
+            ws.write_number(row, 10, resale_eur, nf)
+        else:
+            ws.write_string(row, 10, "Not found", cf)
+
+        ws.write_string(row, 11, buyers_cell, tf)
+
+        # Yellow editable regional sales cells (M..U)
+        for col in range(12, 21):
+            ws.write_blank(row, col, None, yellow_int_fmt)
+
+    last_data_row = data_start_row + len(results) - 1
+    total_row = data_start_row + len(results)
+    ws.set_row(total_row, 24)
+    for col in range(21):
+        ws.write_blank(total_row, col, None, total_fmt)
+    ws.write_string(total_row, 1, "TOTAL", total_fmt)
+    if results:
+        ws.write_formula(total_row, 3, f"=SUM(D3:D{last_data_row + 1})", total_qty_fmt)
+    else:
+        ws.write_number(total_row, 3, 0, total_qty_fmt)
+
+    # Notes section matching user's exact template
+    note_row = total_row + 2
+    ws.write_string(note_row, 1, "Yellow cells are for your own figures (selling price and sales records).", note_fmt)
+    ws.write_string(note_row + 1, 1, "USD to EUR rate:", note_fmt)
+    ws.write_number(note_row + 1, 2, USD_TO_EUR_RATE, note_rate_fmt)
+    ws.merge_range(
+        note_row + 2, 1, note_row + 2, 10,
+        "Rate is approximate (older eBay.de conversions). Resale value is a seller's asking price (new or refurbished, see earlier price file), not what a buyer will pay you.",
+        note_fmt,
+    )
+    ws.merge_range(
+        note_row + 3, 1, note_row + 3, 10,
+        "'Not confirmed' means my searches did not establish it. Cost is the price on your list.",
+        note_fmt,
+    )
+
+    # ── Sheet 2: Potential Buyers (Exact 7-column layout) ──
+    ws_pb = wb.add_worksheet("Potential Buyers")
+    ws_pb.freeze_panes(1, 0)
+    ws_pb.set_row(0, 26)
+    pb_headers = ["S no", "Company", "Region", "Phone", "Email", "What their site says", "Source page"]
+    pb_widths = [6, 26, 26, 22, 34, 38, 56]
+    for col, (h, w) in enumerate(zip(pb_headers, pb_widths)):
+        ws_pb.set_column(col, col, w)
+        ws_pb.write_string(0, col, h, header_fmt)
+
+    buyer_rows: list[tuple[str, str, str, str, str, str]] = []
+    seen_companies: set[str] = set()
+
+    # Discovered buyers from research first
     for r in results:
         for b in r.buyers:
-            contact = next((m.replace("Contact:", "").strip() for m in b.machines_linked if m.startswith("Contact:")), "Not published")
-            ws_buy.write_row(b_row, 0, [
-                r.part_number, b.company_name, b.country, b.buyer_type.value,
-                b.score, "; ".join(b.reasons), contact, ", ".join(b.machines_linked),
-                b.proof_snippet, b.source_url,
-            ])
-            b_row += 1
+            cname = (b.company_name or "").strip()
+            key = cname.lower()
+            if not cname or key in seen_companies:
+                continue
+            seen_companies.add(key)
+            contact = next(
+                (m.replace("Contact:", "").strip() for m in b.machines_linked if m.startswith("Contact:")),
+                "-",
+            )
+            email = contact if "@" in contact else "-"
+            phone = contact if ("@" not in contact and any(ch.isdigit() for ch in contact)) else "-"
+            region = map_country_to_region(b.country) + (f" ({b.country})" if b.country and b.country != "Not found" else "")
+            buyer_rows.append((
+                cname,
+                region,
+                phone,
+                email,
+                "; ".join(b.reasons)[:120] or f"Matched buyer for {r.part_number}",
+                b.source_url or "",
+            ))
 
-    # 4. Market View
-    ws_mkt = wb.add_worksheet("Market View")
-    m_headers = ["Country", "Suppliers", "Total Buyers", "Confirmed", "Probable", "Potential"]
-    for col, h in enumerate(m_headers):
-        ws_mkt.write(0, col, h, header_fmt)
-    for row_idx, m in enumerate(compute_market_view(results), start=1):
-        ws_mkt.write_row(row_idx, 0, [
-            m["country"], m["suppliers"], m["buyers"], m["confirmed"], m["probable"], m["potential"]
-        ])
+    # Append reference public buyback directory (matching user's exact format)
+    for row_tuple in POTENTIAL_BUYERS_DIRECTORY:
+        if row_tuple[0].lower() not in seen_companies:
+            seen_companies.add(row_tuple[0].lower())
+            buyer_rows.append(row_tuple)
 
-    # 5. Alternatives
-    ws_alt = wb.add_worksheet("Alternatives")
-    a_headers = ["Part Number", "Alternative Part", "Manufacturer", "Reason", "Source URL"]
-    for col, h in enumerate(a_headers):
-        ws_alt.write(0, col, h, header_fmt)
-    a_row = 1
-    for r in results:
-        for a in r.alternatives:
-            ws_alt.write_row(a_row, 0, [r.part_number, a.part_number, a.manufacturer, a.reason, a.source_url])
-            a_row += 1
+    for idx, (comp, region, phone, email, desc, src_url) in enumerate(buyer_rows, start=1):
+        row = idx
+        tf = alt_cell_fmt if idx % 2 == 0 else cell_fmt
+        cf = alt_center_fmt if idx % 2 == 0 else center_fmt
+        ws_pb.set_row(row, 24)
+        ws_pb.write_number(row, 0, idx, cf)
+        ws_pb.write_string(row, 1, comp, tf)
+        ws_pb.write_string(row, 2, region, tf)
+        ws_pb.write_string(row, 3, phone, tf)
+        ws_pb.write_string(row, 4, email, tf)
+        ws_pb.write_string(row, 5, desc, tf)
+        if src_url and src_url.startswith(("http://", "https://")):
+            ws_pb.write_url(row, 6, src_url, url_fmt, string=src_url)
+        else:
+            ws_pb.write_string(row, 6, src_url or "-", tf)
 
-    # 6. Conflicts
-    ws_conf = wb.add_worksheet("Conflicts")
-    c_headers = ["Part Number", "Field", "Value", "Source URL"]
-    for col, h in enumerate(c_headers):
-        ws_conf.write(0, col, h, header_fmt)
-    c_row = 1
-    for r in results:
-        for c in r.conflicts:
-            for cl in c.claims:
-                ws_conf.write_row(c_row, 0, [r.part_number, c.field_name, str(cl.value), cl.evidence.source_url])
-                c_row += 1
-
-    # Blueprint Sheet: Availability (part, seller, country, region, quantity, price, currency, condition, link, date checked)
-    ws_avail = wb.add_worksheet("Availability")
-    avail_headers = ["Part", "Seller", "Country", "Region", "Quantity", "Price", "Currency", "Condition", "Link", "Date Checked"]
-    ws_avail.write_row(0, 0, avail_headers, header_fmt)
-    av_row = 1
-    for r in results:
-        for sup in r.suppliers:
-            raw_p = sup.asking_price or "Not published"
-            curr = "USD" if "$" in raw_p else ("EUR" if "€" in raw_p else ("GBP" if "£" in raw_p else ("INR" if "₹" in raw_p else "Not published")))
-            ws_avail.write_row(av_row, 0, [
-                r.part_number,
-                sup.supplier_name,
-                sup.country,
-                map_country_to_region(sup.country),
-                sup.stock,
-                raw_p,
-                curr,
-                sup.condition,
-                sup.source_url,
-                sup.date_checked,
-            ], cell_fmt)
-            av_row += 1
-
-    # Blueprint Sheet: Evidence (every cell's source address, quoted line and capture time)
-    ws_ev = wb.add_worksheet("Evidence")
-    ev_headers = ["Part", "Field", "Value", "Source Address", "Quoted Line", "Capture Time", "Status"]
-    ws_ev.write_row(0, 0, ev_headers, header_fmt)
-    e_row = 1
-    for r in results:
-        for f in r.findings:
-            ws_ev.write_row(e_row, 0, [
-                r.part_number,
-                f.field_name,
-                str(f.value),
-                f.evidence.source_url,
-                f.evidence.snippet,
-                f.evidence.fetched_at,
-                f.status.value,
-            ], cell_fmt)
-            e_row += 1
+    disc_row = len(buyer_rows) + 2
+    ws_pb.merge_range(
+        disc_row, 1, disc_row, 6,
+        "These companies advertise that they buy server hardware. They are not ranked as the largest buyers, and none is confirmed to want a particular part number.",
+        note_fmt,
+    )
 
     try:
         wb.close()
         return out
     except FileCreateError:
-        # Fallback if the user currently has the .xlsx file open in Excel/WPS
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         fallback = out.with_name(f"{out.stem}_{stamp}{out.suffix}")
         wb.filename = str(fallback)
         wb.close()
         return fallback
-
 
 def _p(text: object, style: ParagraphStyle) -> Paragraph:
     safe = xml_escape(str(text if text is not None else "Not found")).replace("\n", "<br/>")
