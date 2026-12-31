@@ -176,7 +176,7 @@ def _query_searxng(query: str) -> list[CandidateHit]:
         return []
     from rel_engine.collectors.searxng import SearXNGClient
 
-    client = SearXNGClient(base_url=base, timeout=4.0, max_retries=2)
+    client = SearXNGClient(base_url=base, timeout=15.0, max_retries=2)
     return [
         CandidateHit(
             url=hit.url,

@@ -681,7 +681,7 @@ class LiveResearchProvider(ResearchProvider):
 
     name = "live"
 
-    def __init__(self, timeout: float = 10.0, max_pages: int = 10) -> None:
+    def __init__(self, timeout: float = 10.0, max_pages: int = 15) -> None:
         self.timeout = timeout
         self.max_pages = max_pages
         self._gemini_down = False
@@ -803,7 +803,7 @@ class LiveResearchProvider(ResearchProvider):
                 continue
             domain_counts[dom] = domain_counts.get(dom, 0) + 1
             diverse_urls.append(u)
-            if len(diverse_urls) >= 10:
+            if len(diverse_urls) >= 15:
                 break
         candidates = diverse_urls or ordered_urls[:8]
         fetched_docs: list[tuple[str, str, str]] = []
@@ -1087,7 +1087,7 @@ class LiveResearchProvider(ResearchProvider):
         statuses: list[str] = []
         searx_url = os.environ.get("SEARXNG_URL", "").strip()
         if searx_url:
-            sx_client = SearXNGClient(base_url=searx_url, timeout=5.0, max_retries=2)
+            sx_client = SearXNGClient(base_url=searx_url, timeout=15.0, max_retries=2)
             sx_hits = sx_client.search(query, count=12)
             if sx_hits:
                 cache = getattr(self, "_serper_cache", None)
@@ -1102,7 +1102,7 @@ class LiveResearchProvider(ResearchProvider):
                 statuses.append(f"searxng={len(sx_hits)}")
 
         serper_key = os.environ.get("SERPER_API_KEY")
-        if serper_key and len(merged) < 12:
+        if serper_key:
             target_gls = getattr(self, "_target_countries", ["us"])[:3]
             for gl in target_gls:
                 gl_code = "gb" if gl == "uk" else gl
@@ -1112,7 +1112,7 @@ class LiveResearchProvider(ResearchProvider):
                         if u not in merged:
                             merged.append(u)
                     statuses.append(f"serper_{gl_code}={len(s_urls)}")
-                if len(merged) >= 15:
+                if len(merged) >= 30:
                     break
 
         if merged:

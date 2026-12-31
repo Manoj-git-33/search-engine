@@ -33,7 +33,7 @@ class SearXNGClient:
     def __init__(
         self,
         base_url: Optional[str] = None,
-        timeout: float = 4.0,
+        timeout: float = 15.0,
         max_retries: int = 2,
     ) -> None:
         raw_url = base_url if base_url is not None else os.getenv("SEARXNG_URL", "")
