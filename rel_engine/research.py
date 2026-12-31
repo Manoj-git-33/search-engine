@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import os
+import ssl
 import re
 import warnings
 from abc import ABC, abstractmethod
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 from urllib.parse import parse_qs, quote_plus, unquote, urlparse
 
@@ -14,12 +16,17 @@ from bs4 import BeautifulSoup, XMLParsedAsHTMLWarning
 
 warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
 
+_SSL_CTX = ssl.create_default_context()
+
+from rel_engine.collectors.firecrawl import FirecrawlClient
+from rel_engine.collectors.searxng import SearXNGClient
 from rel_engine.models import (
     PartInput,
     RawFactClaim,
     SensitiveRecord,
     SourceAuthority,
     SourceEvidence,
+    utc_now_iso,
 )
 
 
@@ -87,8 +94,11 @@ def assert_no_sensitive_leak(query: str, sensitive: SensitiveRecord) -> None:
     for val in forbidden_values:
         if val is None:
             continue
-        s = str(val).strip().lower()
-        if len(s) >= 3 and s in q_low:
+        s_val = str(val).strip().lower()
+        # Ignore short plain numbers (e.g. Cost=320 matching 3200MHz, or Qty=16 matching 16GB)
+        if not s_val or (re.fullmatch(r"\d+(?:\.\d+)?", s_val) and len(s_val) <= 5):
+            continue
+        if len(s_val) >= 4 and re.search(rf"(?<![a-z0-9]){re.escape(s_val)}(?![a-z0-9])", q_low):
             raise SensitiveDataLeakError(
                 f"Blocked outbound query: sensitive value '{val}' detected in query."
             )
@@ -98,9 +108,9 @@ def build_safe_query(part: PartInput) -> str:
     """Construct a public search query using ONLY part_number and description."""
     query = part.part_number.strip()
     if part.description.strip():
-        # Use concise description keywords, never commercial columns
-        desc_words = part.description.strip().split()[:6]
-        query = f"{query} {' '.join(desc_words)}"
+        # Use full concise description keywords (up to 12 words), never commercial columns
+        desc_words = part.description.strip().split()[:12]
+        query = f"{query} {' '.join(desc_words)}".strip()
     assert_no_sensitive_leak(query, part.sensitive)
     return query
 
@@ -663,20 +673,23 @@ class LiveResearchProvider(ResearchProvider):
 
     name = "live"
 
-    def __init__(self, timeout: float = 12.0, max_pages: int = 6) -> None:
+    def __init__(self, timeout: float = 3.5, max_pages: int = 3) -> None:
         self.timeout = timeout
         self.max_pages = max_pages
+        self._gemini_down = False
 
     def research_part(
         self, part: PartInput, countries: list[str]
     ) -> tuple[list[RawFactClaim], dict[str, str]]:
         base_query = build_safe_query(part)
+        pn = part.part_number.strip()
+        desc = part.description.strip()
         queries = [
             base_query,
-            f"{part.part_number.strip()} price stock supplier",
-            f"{part.part_number.strip()} manufacturer datasheet specifications",
-            f'"{part.part_number.strip()}" ("tender" OR "procured" OR "data center" OR "maintenance" OR "contact")',
+            f'"{pn}" price stock supplier OR datasheet OR manufacturer',
         ]
+        if desc and len(desc) >= 6:
+            queries.append(f'"{desc}" part number OR equivalent OR price')
         pages: dict[str, str] = {}
         claims: list[RawFactClaim] = []
         serper_snippets: dict[str, tuple[str, str]] = {}
@@ -689,12 +702,15 @@ class LiveResearchProvider(ResearchProvider):
             )
         }
         self._serper_cache: dict[str, tuple[str, str]] = {}
-        urls = []
+        self._fetched_at_map: dict[str, str] = {}
         for q in queries:
             assert_no_sensitive_leak(q, part.sensitive)
-            for u in self._search_duckduckgo(q):
-                if u not in urls:
-                    urls.append(u)
+        urls: list[str] = []
+        with ThreadPoolExecutor(max_workers=min(5, len(queries))) as search_pool:
+            for found_urls in search_pool.map(self._search_duckduckgo, queries):
+                for u in found_urls:
+                    if u not in urls:
+                        urls.append(u)
         serper_snippets = dict(self._serper_cache)
 
         # Sort URLs by authority tier first so OEM & authorized distributors are always checked first
@@ -713,36 +729,59 @@ class LiveResearchProvider(ResearchProvider):
         ordered_urls.extend(u for u in urls if u not in ordered_urls)
 
         fetch_notes: list[str] = []
-        with httpx.Client(timeout=self.timeout, follow_redirects=True, headers=headers) as client:
-            for url in ordered_urls[:15]:
-                if len(pages) >= self.max_pages:
-                    break
-                try:
-                    resp = client.get(url)
-                    ctype = resp.headers.get("content-type", "")
-                    if resp.status_code != 200 or "text/html" not in ctype:
-                        fetch_notes.append(f"{resp.status_code}")
-                        continue
-                    soup = BeautifulSoup(resp.text, "lxml")
-                    title = (soup.title.string or "").strip() if soup.title else url
-                    meta_desc_tag = soup.find("meta", attrs={"name": "description"})
-                    meta_desc = (meta_desc_tag.get("content", "") or "").strip() if meta_desc_tag else ""
-                    body_text = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))[:15000]
-                    text = f"{title}. {meta_desc}. {body_text}".strip()
-                    if len(body_text) < 120:
-                        continue
-                    pages[url] = text
-                    if api_key:
-                        claims.extend(
-                            self._extract_with_gemini(api_key, part.part_number, url, title, text)
-                        )
-                    else:
-                        claims.extend(
-                            self._extract_deterministic(part.part_number, url, title, text)
-                        )
-                except Exception as exc:
-                    fetch_notes.append(type(exc).__name__)
-                    continue
+
+        def _fetch_one(target_url: str) -> tuple[str, str, str] | None:
+            try:
+                with httpx.Client(verify=_SSL_CTX, timeout=self.timeout, follow_redirects=True, headers=headers) as c:
+                    resp = c.get(target_url)
+                ctype = resp.headers.get("content-type", "")
+                if resp.status_code != 200 or "text/html" not in ctype:
+                    fc_client = FirecrawlClient(timeout=12.0, max_retries=2)
+                    if resp.status_code in (403, 429, 503) and fc_client.configured:
+                        fr = fc_client.scrape(target_url, formats=("markdown",), max_chars=15000)
+                        if fr.success and len(fr.markdown) >= 120:
+                            self._fetched_at_map[target_url] = fr.fetched_at
+                            ftitle = fr.title or target_url
+                            return (target_url, ftitle, f"{ftitle}. {fr.markdown}")
+                    fetch_notes.append(f"{resp.status_code}")
+                    return None
+                soup = BeautifulSoup(resp.text, "html.parser")
+                title = (soup.title.string or "").strip() if soup.title else target_url
+                meta_desc_tag = soup.find("meta", attrs={"name": "description"})
+                meta_desc = (meta_desc_tag.get("content", "") or "").strip() if meta_desc_tag else ""
+                body_text = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))[:15000]
+                if len(body_text) < 120:
+                    fc_client = FirecrawlClient(timeout=12.0, max_retries=2)
+                    if fc_client.configured:
+                        fr = fc_client.scrape(target_url, formats=("markdown",), max_chars=15000)
+                        if fr.success and len(fr.markdown) >= 120:
+                            self._fetched_at_map[target_url] = fr.fetched_at
+                            ftitle = fr.title or title
+                            return (target_url, ftitle, f"{ftitle}. {fr.markdown}")
+                    return None
+                self._fetched_at_map[target_url] = utc_now_iso()
+                return (target_url, title, f"{title}. {meta_desc}. {body_text}".strip())
+            except Exception as exc:
+                fetch_notes.append(type(exc).__name__)
+                return None
+
+        candidates = ordered_urls[:6]
+        fetched_docs: list[tuple[str, str, str]] = []
+        if candidates:
+            with ThreadPoolExecutor(max_workers=min(6, len(candidates))) as pool:
+                futures = [pool.submit(_fetch_one, u) for u in candidates]
+                for fut in as_completed(futures):
+                    item = fut.result()
+                    if item is not None:
+                        fetched_docs.append(item)
+                        if len(fetched_docs) >= self.max_pages:
+                            break
+
+        page_docs_for_ai: list[tuple[str, str, str]] = []
+        for url, title, text in fetched_docs[: self.max_pages]:
+            pages[url] = text
+            claims.extend(self._extract_deterministic(part.part_number, url, title, text))
+            page_docs_for_ai.append((url, title, text[:2500]))
 
         # Always extract from Serper's live Google snippets for all remaining URLs
         snippet_docs: list[tuple[str, str, str]] = []
@@ -757,12 +796,19 @@ class LiveResearchProvider(ResearchProvider):
                     self._extract_deterministic(part.part_number, url, title, text)
                 )
 
-        # Single batched Gemini extraction across all Serper snippets (fast, low RPM usage)
-        if api_key and snippet_docs:
-            ai_batch_claims = self._extract_batch_with_gemini(
-                api_key, part.part_number, snippet_docs[:18]
-            )
-            claims.extend(ai_batch_claims)
+        # Single combined Gemini call across fetched pages + Serper snippets (1 call per part max)
+        combined_ai_docs = (page_docs_for_ai + snippet_docs)[:15]
+        if api_key and combined_ai_docs and not self._gemini_down:
+            try:
+                ai_batch_claims = self._extract_batch_with_gemini(
+                    api_key, part.part_number, combined_ai_docs
+                )
+                if not ai_batch_claims:
+                    # Do not retry failing Gemini repeatedly inside a batch if 429/error tripped
+                    pass
+                claims.extend(ai_batch_claims)
+            except Exception:
+                self._gemini_down = True
 
         if not urls:
             print(
@@ -789,7 +835,7 @@ class LiveResearchProvider(ResearchProvider):
             import json
             from google import genai
 
-            client = genai.Client(api_key=api_key)
+            client = genai.Client(api_key=api_key, http_options={'timeout': 12000})
             joined = "\n\n".join(
                 f"[SOURCE {i}] URL: {url}\nTitle: {title}\nText: {text}"
                 for i, (url, title, text) in enumerate(docs, start=1)
@@ -812,7 +858,7 @@ class LiveResearchProvider(ResearchProvider):
                 f"{joined[:14000]}"
             )
             resp = client.models.generate_content(
-                model="gemini-2.5-flash",
+                model="gemini-3.5-flash-lite",
                 contents=prompt,
             )
             raw = (resp.text or "").strip()
@@ -839,6 +885,7 @@ class LiveResearchProvider(ResearchProvider):
                             source_url=s_url,
                             source_title=url_title_map[s_url],
                             snippet=snippet,
+                            fetched_at=getattr(self, "_fetched_at_map", {}).get(s_url, utc_now_iso()),
                             domain_type="public",
                             authority_tier=authority,
                             source_domain=root_domain,
@@ -848,7 +895,9 @@ class LiveResearchProvider(ResearchProvider):
             print(f"[live-debug] Gemini AI extracted {len(claims)} claim(s) from snippets.")
             return claims
         except Exception as exc:
-            print(f"[live-debug] Gemini batch extraction skipped ({type(exc).__name__}).")
+            print(f"[live-debug] Gemini batch extraction skipped ({type(exc).__name__}): {str(exc)[:120]}")
+            if "429" in str(exc) or "404" in str(exc) or "403" in str(exc):
+                self._gemini_down = True
             return []
 
     def _extract_with_gemini(
@@ -859,7 +908,7 @@ class LiveResearchProvider(ResearchProvider):
             import json
             from google import genai
 
-            client = genai.Client(api_key=api_key)
+            client = genai.Client(api_key=api_key, http_options={'timeout': 12000})
             prompt = (
                 f"Extract verified facts ONLY from the page text below for part '{part_number}'.\n"
                 "Return a JSON array of objects with keys: category, field_name, value, snippet.\n"
@@ -869,7 +918,7 @@ class LiveResearchProvider(ResearchProvider):
                 f"Page URL: {url}\nPage Title: {title}\nPage Text:\n{text[:8000]}"
             )
             resp = client.models.generate_content(
-                model="gemini-2.5-flash",
+                model="gemini-3.5-flash-lite",
                 contents=prompt,
             )
             raw = (resp.text or "").strip()
@@ -915,13 +964,14 @@ class LiveResearchProvider(ResearchProvider):
         return None
 
     def _search_google_serper(self, query: str, api_key: str) -> list[str]:
-        try:
-            with httpx.Client(timeout=self.timeout) as client:
-                resp = client.post(
-                    "https://google.serper.dev/search",
-                    headers={"X-API-KEY": api_key, "Content-Type": "application/json"},
-                    json={"q": query, "gl": "us", "hl": "en", "num": 20},
-                )
+        for attempt in range(2):
+            try:
+                with httpx.Client(verify=_SSL_CTX, timeout=max(10.0, self.timeout)) as client:
+                    resp = client.post(
+                        "https://google.serper.dev/search",
+                        headers={"X-API-KEY": api_key, "Content-Type": "application/json"},
+                        json={"q": query, "gl": "us", "hl": "en", "num": 15},
+                    )
                 if resp.status_code == 200:
                     data = resp.json()
                     links: list[str] = []
@@ -940,13 +990,15 @@ class LiveResearchProvider(ResearchProvider):
                                     snip,
                                 )
                     return links
-        except Exception:
-            pass
+            except Exception:
+                if attempt == 0:
+                    import time
+                    time.sleep(0.5)
         return []
 
     def _search_google_cse(self, query: str, api_key: str, cse_id: str) -> list[str]:
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with httpx.Client(verify=_SSL_CTX, timeout=self.timeout) as client:
                 resp = client.get(
                     "https://www.googleapis.com/customsearch/v1",
                     params={"key": api_key, "cx": cse_id, "q": query, "num": 10},
@@ -968,9 +1020,9 @@ class LiveResearchProvider(ResearchProvider):
             from google import genai
             from google.genai import types
 
-            client = genai.Client(api_key=api_key)
+            client = genai.Client(api_key=api_key, http_options={'timeout': 12000})
             resp = client.models.generate_content(
-                model="gemini-2.5-flash",
+                model="gemini-3.5-flash-lite",
                 contents=f"Search Google for: {query}",
                 config=types.GenerateContentConfig(
                     tools=[types.Tool(google_search=types.GoogleSearch())]
@@ -991,6 +1043,24 @@ class LiveResearchProvider(ResearchProvider):
             return []
 
     def _search_duckduckgo(self, query: str) -> list[str]:
+        searx_url = os.environ.get("SEARXNG_URL", "").strip()
+        if searx_url:
+            sx_client = SearXNGClient(base_url=searx_url, timeout=4.0, max_retries=2)
+            sx_hits = sx_client.search(query, count=12)
+            if sx_hits:
+                cache = getattr(self, "_serper_cache", None)
+                ts_map = getattr(self, "_fetched_at_map", None)
+                links: list[str] = []
+                for h in sx_hits:
+                    if h.url not in links:
+                        links.append(h.url)
+                    if isinstance(cache, dict) and h.url not in cache:
+                        cache[h.url] = (h.title, h.snippet)
+                    if isinstance(ts_map, dict) and h.url not in ts_map:
+                        ts_map[h.url] = h.fetched_at
+                self._last_search_status = "searxng=200"
+                return links
+
         serper_key = os.environ.get("SERPER_API_KEY")
         if serper_key:
             urls = self._search_google_serper(query, serper_key)
@@ -1023,11 +1093,11 @@ class LiveResearchProvider(ResearchProvider):
         urls: list[str] = []
         statuses: list[str] = []
         try:
-            with httpx.Client(timeout=self.timeout, follow_redirects=True, headers=headers) as client:
+            with httpx.Client(verify=_SSL_CTX, timeout=self.timeout, follow_redirects=True, headers=headers) as client:
                 resp = client.get(f"https://html.duckduckgo.com/html/?q={quote_plus(query)}")
                 statuses.append(f"ddg={resp.status_code}")
                 if resp.status_code == 200:
-                    soup = BeautifulSoup(resp.text, "lxml")
+                    soup = BeautifulSoup(resp.text, "html.parser")
                     for a in soup.select("a.result__a"):
                         resolved = self._extract_ddg_url(a.get("href", ""))
                         if resolved and resolved not in urls:
@@ -1077,6 +1147,7 @@ class LiveResearchProvider(ResearchProvider):
                 source_url=url,
                 source_title=title,
                 snippet=snip,
+                fetched_at=getattr(self, "_fetched_at_map", {}).get(url, utc_now_iso()),
                 domain_type=dtype,
                 authority_tier=authority,
                 source_domain=root_domain,

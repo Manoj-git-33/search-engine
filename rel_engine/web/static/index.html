@@ -1,0 +1,621 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>REL Group – Global Intelligence</title>
+  <link rel="icon" type="image/svg+xml" href="/static/REL-Group-logo.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Open+Sans:wght@400;600;700&family=Roboto:wght@400;500;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+
+  <!-- ================= LOGIN SCREEN (INSPECTED FROM REL-GROUP.COM) ================= -->
+  <section id="login-screen" class="login-screen">
+    <header class="rel-navbar">
+      <div class="rel-nav-inner">
+        <nav class="rel-nav-group rel-nav-left">
+          <span class="rel-nav-static active">About</span>
+          <span class="rel-nav-static">Quality Management</span>
+          <span class="rel-nav-static">Supply Chain</span>
+        </nav>
+        <div class="rel-logo-crest">
+          <img src="/static/REL-Group-logo.svg" alt="REL Group" />
+        </div>
+        <nav class="rel-nav-group rel-nav-right">
+          <span class="rel-nav-static">Global Intelligence</span>
+          <span class="rel-nav-static">Buyer Leads</span>
+          <span class="rel-nav-static">Reports</span>
+        </nav>
+      </div>
+    </header>
+
+    <div class="login-gradient-stage">
+      <div class="login-stage-inner">
+        <div class="login-hero-copy">
+          <span class="hero-eyebrow">We are REL Group · Global Intelligence</span>
+          <h1>Quality guaranteed in everything we do</h1>
+          <p class="hero-lead">
+            Built for REL Group by Nayaruvi Technologies. Upload an Excel list of part numbers to automatically
+            identify products, separate manufacturers from sellers, compare supplier pricing, and discover
+            ranked global buyers — every finding backed by its source.
+          </p>
+
+          <div class="rel-promise-grid">
+            <div class="rel-promise-card">
+              <h3>Right Part · Right Place</h3>
+              <p>Excel / CSV ingestion with missing &amp; duplicate row detection, product specs, matching numbers, and alternatives.</p>
+            </div>
+            <div class="rel-promise-card">
+              <h3>Verified &amp; Protected</h3>
+              <p>Source-backed claims, conflict side-by-side review, and strict admin-only isolation for Cost, Sales, and Bidder data.</p>
+            </div>
+          </div>
+
+          <div class="rel-iso-row">
+            <span class="iso-pill">ISO 9001 Quality</span>
+            <span class="iso-pill">ISO 14001 Environmental</span>
+            <span class="iso-pill">UK · Asia · Czech Republic · USA</span>
+          </div>
+        </div>
+
+        <div class="login-card">
+          <h2>Team Portal Sign In</h2>
+          <p class="subtitle">Log in with your assigned REL Group account. Role permissions control research, review, and commercial data access.</p>
+
+          <div id="login-error" class="alert alert-error hidden"></div>
+
+          <form id="login-form">
+            <div class="field">
+              <label for="login-username">Username</label>
+              <input id="login-username" class="input" type="text" placeholder="e.g. admin" autocomplete="username" required />
+            </div>
+            <div class="field">
+              <label for="login-password">Password</label>
+              <input id="login-password" class="input" type="password" placeholder="Enter password" autocomplete="current-password" required />
+            </div>
+            <button id="login-btn" class="btn btn-rel-primary btn-block" type="submit">Sign In</button>
+          </form>
+
+          <div class="demo-accounts">
+            <div class="demo-accounts-label">Quick Sign-In Roles</div>
+            <div class="demo-role-grid">
+              <button type="button" class="demo-role-btn" data-user="admin" data-pass="admin123">
+                <strong>Admin</strong>
+                <span>Full access</span>
+              </button>
+              <button type="button" class="demo-role-btn" data-user="analyst" data-pass="analyst123">
+                <strong>Analyst</strong>
+                <span>Research &amp; review</span>
+              </button>
+              <button type="button" class="demo-role-btn" data-user="viewer" data-pass="viewer123">
+                <strong>Viewer</strong>
+                <span>Read-only</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <footer class="rel-footer">
+      <div class="rel-footer-inner">
+        <div class="footer-col">
+          <h4>UK Offices</h4>
+          <p>REL Group Ltd<br/>Supply Chain &amp; Technical Services<br/>United Kingdom</p>
+        </div>
+        <div class="footer-col">
+          <h4>Overseas Offices</h4>
+          <p>REL Group Asia Pte Ltd<br/>REL Czech Republic<br/>REL USA</p>
+        </div>
+        <div class="footer-col">
+          <h4>Standards</h4>
+          <p>Quality Policy (ISO 9001)<br/>Environmental Management (ISO 14001)<br/>Source-Backed Verification</p>
+        </div>
+        <div class="footer-col">
+          <h4>Platform</h4>
+          <p>REL Group – Global Intelligence<br/>Prepared by Nayaruvi Technologies<br/>24 December 2026</p>
+        </div>
+      </div>
+      <div class="rel-footer-bottom">
+        © REL Group Ltd · Specialists in Supply Chain &amp; Global Intelligence
+      </div>
+    </footer>
+  </section>
+
+  <!-- ================= APP SHELL (CENTRED LOGO BETWEEN MENU) ================= -->
+  <div id="app-shell" class="app-shell hidden">
+    <header class="rel-navbar">
+      <div class="rel-nav-inner">
+        <nav class="rel-nav-group rel-nav-left">
+          <button class="nav-item rel-nav-link active" data-view="dashboard" type="button">Dashboard</button>
+          <button class="nav-item rel-nav-link" data-view="upload" type="button">Upload Excel</button>
+          <button class="nav-item rel-nav-link" data-view="parts" type="button">Parts</button>
+        </nav>
+
+        <div class="rel-logo-crest" title="REL Group – Global Intelligence" data-goto="dashboard">
+          <img src="/static/REL-Group-logo.svg" alt="REL Group" />
+        </div>
+
+        <nav class="rel-nav-group rel-nav-right">
+          <button class="nav-item rel-nav-link" data-view="buyers" type="button">Buyer Leads</button>
+          <button class="nav-item rel-nav-link" data-view="lookup" type="button">Lookup</button>
+          <button class="nav-item rel-nav-link" data-view="reports" type="button">Reports</button>
+          <div class="rel-user-pill">
+            <span id="user-avatar" class="user-avatar-sm">A</span>
+            <span class="rel-user-text">
+              <strong id="user-name">admin</strong>
+              <small id="user-role">admin</small>
+            </span>
+            <button id="logout-btn" class="rel-signout-icon" type="button" title="Sign Out">Sign Out</button>
+          </div>
+        </nav>
+      </div>
+    </header>
+
+    <!-- Brand Hero Banner -->
+    <section class="rel-hero-strip">
+      <div class="rel-hero-inner">
+        <div>
+          <span class="strip-eyebrow">The REL Group Promise · Right Part, Right Place, Right Price</span>
+          <h1 id="page-title">Intelligence Dashboard</h1>
+          <p id="page-subtitle">Overview of researched parts, suppliers, buyer leads, and market coverage.</p>
+        </div>
+        <div class="topbar-actions">
+          <span id="global-export-actions" style="display:inline-flex; gap:10px; flex-wrap:wrap;">
+            <a href="/api/export/excel" class="btn btn-outline-light btn-sm" title="Full database Excel export">Export All Excel</a>
+            <a href="/api/export/pdf" class="btn btn-outline-light btn-sm" title="Full database PDF export">Export All PDF</a>
+          </span>
+          <button id="topbar-upload-btn" class="btn btn-light-solid btn-sm" type="button">+ Upload File</button>
+        </div>
+      </div>
+    </section>
+
+    <main class="content">
+      <!-- ========== DASHBOARD VIEW ========== -->
+      <section id="view-dashboard" class="view">
+        <div class="kpi-grid" id="kpi-grid"></div>
+
+        <div class="grid-2">
+          <div class="card" style="margin-bottom:0;">
+            <div class="card-header">
+              <div>
+                <h3>Market View by Country</h3>
+                <div class="card-sub">Distribution of suppliers and possible buyers (Confirmed / Probable / Potential)</div>
+              </div>
+              <span class="badge badge-neutral">Blue: Suppliers · Green: Buyers</span>
+            </div>
+            <div class="card-body">
+              <div id="market-bars" class="market-bars"></div>
+            </div>
+          </div>
+
+          <div class="card" style="margin-bottom:0;">
+            <div class="card-header">
+              <div>
+                <h3>Recent Upload Runs</h3>
+                <div class="card-sub">Validation &amp; research history</div>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>File</th>
+                    <th>Valid</th>
+                    <th>Issues</th>
+                    <th>Mode</th>
+                  </tr>
+                </thead>
+                <tbody id="recent-runs-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:20px;">
+          <div class="card-header">
+            <div>
+              <h3>Researched Parts Overview</h3>
+              <div class="card-sub">Click any part row to inspect source-backed details, suppliers, buyers, conflicts, and findings.</div>
+            </div>
+            <button class="btn btn-secondary btn-sm" type="button" data-goto="parts">View all →</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Part Number</th>
+                  <th>Product Name</th>
+                  <th>Manufacturer</th>
+                  <th>Production</th>
+                  <th>Suppliers</th>
+                  <th>Buyers</th>
+                  <th>Conflicts</th>
+                </tr>
+              </thead>
+              <tbody id="dash-parts-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- REL Group Branded Services & Pipeline Band -->
+        <section class="rel-capabilities-band">
+          <div class="band-head">
+            <span>We are perfectly placed to make a difference to your Business</span>
+            <h2>5-Step Verified Global Intelligence Workflow</h2>
+          </div>
+          <div class="band-steps">
+            <div class="band-step"><strong>1. Upload</strong><span>Excel / CSV validation with duplicate &amp; missing flags</span></div>
+            <div class="band-step"><strong>2. Research</strong><span>Manufacturer, supplier, company &amp; tender sites</span></div>
+            <div class="band-step"><strong>3. Understand</strong><span>Structured specs, pricing &amp; linked equipment</span></div>
+            <div class="band-step"><strong>4. Check</strong><span>Every claim verified with source proof &amp; conflicts</span></div>
+            <div class="band-step"><strong>5. Report</strong><span>Team dashboard with Excel &amp; PDF exports</span></div>
+          </div>
+          <div style="margin-top:24px; text-align:center;">
+            <button class="btn btn-outline-light" type="button" data-goto="upload">Upload Parts Excel</button>
+          </div>
+        </section>
+
+        <!-- Ecosystem Brands Strip (matching rel-group.com clients band) -->
+        <div class="rel-ecosystem-strip">
+          <div class="ecosystem-label">Global Supply Chain &amp; Hardware Ecosystem Coverage</div>
+          <div class="ecosystem-logos">
+            <span>Dell</span>
+            <span>HPE</span>
+            <span>Cisco</span>
+            <span>Lenovo</span>
+            <span>IBM</span>
+            <span>Aruba</span>
+            <span>Seagate</span>
+            <span>Foxconn</span>
+            <span>Flextronics</span>
+            <span>Tech Data</span>
+            <span>Ingram Micro</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========== UPLOAD VIEW ========== -->
+      <section id="view-upload" class="view hidden">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3>Upload Excel or CSV File</h3>
+              <div class="card-sub">Automatically flags missing/duplicate rows and isolates admin-only columns (Cost, Sales, Bidder) from web searches.</div>
+            </div>
+            <a href="/api/sample-excel" class="btn btn-secondary btn-sm">Download Sample Excel</a>
+          </div>
+          <div class="card-body">
+            <div id="upload-readonly-notice" class="alert alert-warning hidden">
+              Your account role is <strong>viewer</strong> (read-only). Sign in as <strong>admin</strong> or <strong>analyst</strong> to upload files and run research.
+            </div>
+
+            <div id="dropzone" class="dropzone">
+              <input id="file-input" type="file" accept=".xlsx,.csv" class="hidden" />
+              <div class="dropzone-icon">
+                <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+              </div>
+              <h4>Drag &amp; drop your Excel file here</h4>
+              <p>Supports <strong>.xlsx</strong> and <strong>.csv</strong> · Or click to browse from your computer</p>
+              <div id="selected-file" class="selected-file hidden"></div>
+            </div>
+
+            <div class="detail-grid" style="margin-top:20px;">
+              <div class="detail-item" style="background:var(--surface);">
+                <div class="k">Target Countries (for buyer search)</div>
+                <div class="country-chips" id="upload-country-chips" style="margin-top:8px;">
+                  <span class="chip active" data-country="US">US</span>
+                  <span class="chip active" data-country="UK">UK</span>
+                  <span class="chip active" data-country="DE">DE</span>
+                  <span class="chip active" data-country="IN">IN</span>
+                  <span class="chip" data-country="AE">AE</span>
+                  <span class="chip" data-country="SG">SG</span>
+                  <span class="chip" data-country="JP">JP</span>
+                  <span class="chip" data-country="ALL">All Countries</span>
+                </div>
+              </div>
+
+              <div class="detail-item" style="background:var(--surface);">
+                <div class="k">Research Mode &amp; Options</div>
+                <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-top:8px;">
+                  <select id="upload-provider" class="select" style="max-width:220px;">
+                    <option value="live" selected>Live Public Web Mode</option>
+                    <option value="demo">Demo Mode (Deterministic)</option>
+                  </select>
+                  <label style="display:flex; align-items:center; gap:6px; font-size:12.5px; color:var(--text-secondary); cursor:pointer;">
+                    <input id="upload-refresh" type="checkbox" /> Force fresh lookup
+                  </label>
+                </div>
+                <div id="live-mode-note" class="muted hidden" style="font-size:11.5px; margin-top:6px;">
+                  Note: Live mode queries approved public web sources (<code>SERPER_API_KEY</code> optional for richer results).
+                </div>
+              </div>
+            </div>
+
+            <div style="display:flex; align-items:center; gap:12px; margin-top:6px;">
+              <button id="run-upload-btn" class="btn btn-rel-primary" type="button" disabled>
+                Run 5-Step Intelligence Pipeline
+              </button>
+              <span id="upload-status-text" class="muted" style="font-size:13px;"></span>
+            </div>
+
+            <div class="pipeline-steps" id="pipeline-steps">
+              <div class="pipe-step" data-step="1"><div class="step-num">Step 1</div><div class="step-title">Upload &amp; Validate</div></div>
+              <div class="pipe-step" data-step="2"><div class="step-num">Step 2</div><div class="step-title">Research Sources</div></div>
+              <div class="pipe-step" data-step="3"><div class="step-num">Step 3</div><div class="step-title">Understand Facts</div></div>
+              <div class="pipe-step" data-step="4"><div class="step-num">Step 4</div><div class="step-title">Check &amp; Verify</div></div>
+              <div class="pipe-step" data-step="5"><div class="step-num">Step 5</div><div class="step-title">Generate Report</div></div>
+            </div>
+          </div>
+        </div>
+
+        <div id="upload-results-card" class="card hidden">
+          <div class="card-header">
+            <div>
+              <h3 id="upload-results-title">Run Summary</h3>
+              <div id="upload-results-sub" class="card-sub"></div>
+            </div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <a id="upload-download-pdf" href="#" class="btn btn-rel-primary btn-sm">Export PDF</a>
+              <a id="upload-download-excel" href="#" class="btn btn-success btn-sm">Export Excel</a>
+              <button class="btn btn-secondary btn-sm" type="button" data-goto="parts">Inspect Parts</button>
+            </div>
+          </div>
+          <div class="card-body">
+            <div id="upload-sensitive-alert" class="alert alert-info hidden"></div>
+            <div id="upload-issues-box" class="hidden" style="margin-bottom:16px;"></div>
+            <div id="upload-errors-box" class="hidden" style="margin-bottom:16px;"></div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Part Number</th>
+                    <th>Product Name</th>
+                    <th>Manufacturer</th>
+                    <th>Suppliers</th>
+                    <th>Buyers</th>
+                    <th>Conflicts</th>
+                  </tr>
+                </thead>
+                <tbody id="upload-parts-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========== PARTS & VERIFICATION VIEW ========== -->
+      <section id="view-parts" class="view hidden">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3>Parts &amp; Source Verification</h3>
+              <div class="card-sub">Search by part number, product, manufacturer, supplier, or buyer. Click any row to inspect &amp; approve/reject findings.</div>
+            </div>
+            <div class="filter-bar">
+              <input id="parts-search" class="input" type="search" placeholder="Search part, company, product..." />
+              <select id="parts-country" class="select">
+                <option value="ALL">All Countries</option>
+              </select>
+              <select id="parts-buyer-type" class="select">
+                <option value="ALL">All Buyer Types</option>
+                <option value="Confirmed">Confirmed</option>
+                <option value="Probable">Probable</option>
+                <option value="Potential">Potential</option>
+              </select>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Part Number</th>
+                  <th>Product Name</th>
+                  <th>Manufacturer</th>
+                  <th>In Production</th>
+                  <th>Suppliers</th>
+                  <th>Buyer Breakdown</th>
+                  <th>Conflicts</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="parts-table-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========== BUYERS INTELLIGENCE VIEW ========== -->
+      <section id="view-buyers" class="view hidden">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3>Ranked Buyer Leads</h3>
+              <div class="card-sub">Every lead is clearly labeled so a possible lead is never mistaken for a proven customer.</div>
+            </div>
+            <div class="filter-bar">
+              <input id="buyers-search" class="input" type="search" placeholder="Search company or part..." />
+              <select id="buyers-country" class="select">
+                <option value="ALL">All Countries</option>
+              </select>
+              <select id="buyers-type" class="select">
+                <option value="ALL">All Types</option>
+                <option value="Confirmed">Confirmed</option>
+                <option value="Probable">Probable</option>
+                <option value="Potential">Potential</option>
+              </select>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Company</th>
+                  <th>Country</th>
+                  <th>Part</th>
+                  <th>Classification</th>
+                  <th>Lead Score</th>
+                  <th>Reasons &amp; Proof</th>
+                </tr>
+              </thead>
+              <tbody id="buyers-table-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========== SINGLE LOOKUP VIEW ========== -->
+      <section id="view-lookup" class="view hidden">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3>Single-Part Intelligence Lookup</h3>
+              <div class="card-sub">Quickly research one part number without uploading an Excel spreadsheet.</div>
+            </div>
+          </div>
+          <div class="card-body">
+            <form id="lookup-form" style="display:grid; grid-template-columns: 1fr 1.2fr 0.7fr auto; gap:12px; align-items:end;">
+              <div class="field" style="margin-bottom:0;">
+                <label for="lookup-part">Part Number *</label>
+                <input id="lookup-part" class="input" type="text" placeholder="e.g. SKF-6205-2RS" required />
+              </div>
+              <div class="field" style="margin-bottom:0;">
+                <label for="lookup-desc">Description (optional)</label>
+                <input id="lookup-desc" class="input" type="text" placeholder="e.g. Deep groove ball bearing" />
+              </div>
+              <div class="field" style="margin-bottom:0;">
+                <label for="lookup-provider">Mode</label>
+                <select id="lookup-provider" class="select">
+                  <option value="live" selected>Live Web</option>
+                  <option value="demo">Demo</option>
+                </select>
+              </div>
+              <button id="lookup-btn" class="btn btn-rel-primary" type="submit">Research Part</button>
+            </form>
+            <div id="lookup-error" class="alert alert-error hidden" style="margin-top:14px;"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========== REPORTS VIEW ========== -->
+      <section id="view-reports" class="view hidden">
+        <div class="report-grid">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>Excel Intelligence Workbook</h3>
+                <div class="card-sub">Multi-sheet report: REL Summary, Parts, Suppliers, Buyers, Market View, Alternatives &amp; Conflicts.</div>
+              </div>
+            </div>
+            <div class="card-body">
+              <p class="muted" style="margin-top:0;">
+                Automatically includes administrator-only commercial columns (<strong>Cost</strong>, <strong>Sales</strong>, <strong>Bidder</strong>) only when downloaded by an <strong>admin</strong> account.
+              </p>
+              <a href="/api/export/excel" class="btn btn-rel-primary">Download Excel (.xlsx)</a>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>Executive PDF Report</h3>
+                <div class="card-sub">Print-ready summary report covering parts, manufacturers, suppliers, buyers, and conflicts.</div>
+              </div>
+            </div>
+            <div class="card-body">
+              <p class="muted" style="margin-top:0;">
+                Cleanly formatted for leadership review and sharing with sales and procurement teams across REL Group.
+              </p>
+              <a href="/api/export/pdf" class="btn btn-secondary">Download PDF (.pdf)</a>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3>Role-Based Data Protection</h3>
+              <div class="card-sub">Active security rules enforced by the backend</div>
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="detail-grid" style="margin-bottom:0;">
+              <div class="detail-item">
+                <div class="k">Commercial Isolation</div>
+                <div class="v">Cost, Sales, and Bidder columns are stripped before any web search and visible only to <strong>admin</strong> users.</div>
+              </div>
+              <div class="detail-item">
+                <div class="k">Source-Backed Accuracy</div>
+                <div class="v">Unverified claims are rejected automatically. Missing values show <em>"Not found"</em> and disagreements show both sources.</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="rel-footer">
+      <div class="rel-footer-inner">
+        <div class="footer-col">
+          <h4>UK Offices</h4>
+          <p>REL Group Ltd<br/>Supply Chain &amp; Technical Services<br/>United Kingdom</p>
+        </div>
+        <div class="footer-col">
+          <h4>Overseas Offices</h4>
+          <p>REL Group Asia Pte Ltd<br/>REL Czech Republic<br/>REL USA</p>
+        </div>
+        <div class="footer-col">
+          <h4>Useful Links</h4>
+          <p>
+            <button type="button" class="footer-link" data-goto="dashboard">Dashboard</button><br/>
+            <button type="button" class="footer-link" data-goto="upload">Upload Excel</button><br/>
+            <button type="button" class="footer-link" data-goto="reports">Reports &amp; Exports</button>
+          </p>
+        </div>
+        <div class="footer-col">
+          <h4>Standards</h4>
+          <p>Quality Policy (ISO 9001)<br/>Environmental Management (ISO 14001)<br/>Prepared by Nayaruvi Technologies</p>
+        </div>
+      </div>
+      <div class="rel-footer-bottom">
+        © REL Group Ltd · Specialists in Supply Chain &amp; Global Intelligence
+      </div>
+    </footer>
+  </div>
+
+  <!-- ================= PART DETAIL DRAWER ================= -->
+  <div id="part-drawer-backdrop" class="drawer-backdrop hidden">
+    <div class="drawer" role="dialog" aria-modal="true">
+      <div class="drawer-header">
+        <div>
+          <span id="drawer-part-number" class="mono" style="font-size:13px; color:#d6f2ff;"></span>
+          <h2 id="drawer-title">Part Details</h2>
+          <div id="drawer-badges" style="display:flex; gap:6px; flex-wrap:wrap; margin-top:6px;"></div>
+        </div>
+        <div style="display:flex; gap:8px;">
+          <a id="drawer-download-pdf" href="#" class="btn btn-light-solid btn-sm">Download Part PDF</a>
+          <button id="drawer-close" class="btn btn-outline-light btn-sm" type="button">Close</button>
+        </div>
+      </div>
+      <div class="drawer-tabs" id="drawer-tabs">
+        <button class="tab-btn active" data-tab="overview">Overview</button>
+        <button class="tab-btn" data-tab="electromind">ElectroMind AI (Qwen 3.5)</button>
+        <button class="tab-btn" data-tab="suppliers">Suppliers</button>
+        <button class="tab-btn" data-tab="buyers">Buyers</button>
+        <button class="tab-btn" data-tab="alternatives">Alternatives &amp; Matches</button>
+        <button class="tab-btn" data-tab="conflicts">Conflicts</button>
+        <button class="tab-btn" data-tab="findings">Verify &amp; Review</button>
+        <button class="tab-btn" data-tab="sensitive">Commercial (Admin)</button>
+      </div>
+      <div class="drawer-body" id="drawer-body"></div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

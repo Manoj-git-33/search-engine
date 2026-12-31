@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 import sqlite3
 from pathlib import Path
 from typing import Optional
@@ -18,6 +19,18 @@ from rel_engine.models import (
 )
 
 DEFAULT_DB_PATH = Path(".rel_engine") / "rel_engine.db"
+
+
+def is_result_fresh(result: PartResearchResult, max_age_days: int = 7) -> bool:
+    """Return True if a cached part result is within the 7-day price/stock freshness window."""
+    if not result.updated_at:
+        return False
+    try:
+        ts = datetime.fromisoformat(result.updated_at.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    age_days = (datetime.now(timezone.utc) - ts).total_seconds() / 86400.0
+    return age_days <= max_age_days
 
 
 class Storage:

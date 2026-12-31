@@ -57,6 +57,11 @@ DESCRIPTION_ALIASES = (
 )
 
 
+def normalize_part_number(pn: str) -> str:
+    """Normalize part number (strip spaces, dashes, slashes, uppercase) for deduplication/lookup."""
+    return re.sub(r"[\s\-_/]+", "", (pn or "").strip().upper())
+
+
 def _normalize_header(name: str) -> str:
     return re.sub(r"\s+", " ", (name or "").strip().lower())
 
@@ -219,7 +224,7 @@ def ingest_file(file_path: str | Path) -> IngestResult:
                 )
             )
 
-        norm_pn = pn.upper()
+        norm_pn = normalize_part_number(pn)
         if norm_pn in seen_parts:
             issues.append(
                 IngestIssue(

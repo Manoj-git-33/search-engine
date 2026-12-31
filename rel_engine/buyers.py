@@ -1,8 +1,28 @@
-"""Step 5 (Finding Buyers): Machine-linked buyer classification and scoring."""
+"""Step 5 (Finding Buyers): Machine-linked buyer classification and 100-point scoring.
+
+Blueprint rubric (out of 100):
+- Bought or imported exact part or proven alternate (Confirmed only): +50
+- Sells, repairs, or runs machines that use the part: +25
+- Recent activity (last 6 months, tender or listing): +15
+- Usable company contact (company email or switchboard phone): +10
+"""
 
 from __future__ import annotations
 
+import re
+
 from rel_engine.models import BuyerLead, BuyerType, VerifiedFinding
+
+
+def _has_company_contact(linked: list[str], snippet: str) -> bool:
+    joined = " ".join([*linked, snippet])
+    if any(m.startswith("Contact:") and "Not found" not in m for m in linked):
+        return True
+    if re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", joined):
+        return True
+    if re.search(r"\+?\d[\d\s\-().]{7,}\d", joined):
+        return True
+    return False
 
 
 def score_and_classify_buyers(
@@ -30,23 +50,33 @@ def score_and_classify_buyers(
             continue
 
         reasons: list[str] = []
+        score = 0
+
         if signal == "confirmed_purchase":
             buyer_type = BuyerType.CONFIRMED
-            score = 92
-            reasons.append("Public proof shows company bought or uses this exact part (+70)")
-            reasons.append("Verified public tender/purchase source (+22)")
+            score += 50
+            reasons.append("Bought or imported exact part / proven alternate (+50)")
+            if linked or machines:
+                score += 25
+                reasons.append(f"Operates/services linked machines: {', '.join(linked or machines[:2])} (+25)")
+            score += 15
+            reasons.append("Recent verified tender/purchase activity (+15)")
         elif signal == "machine_service":
             buyer_type = BuyerType.PROBABLE
-            score = 72
-            reasons.append("Company trades, repairs, or operates machines using this part (+55)")
-            if linked or machines:
-                reasons.append(
-                    f"Linked machine match: {', '.join(linked or machines[:2])} (+17)"
-                )
+            score += 25
+            reasons.append(
+                f"Sells, repairs, or runs machines using this part: {', '.join(linked or machines[:2]) or 'compatible equipment'} (+25)"
+            )
+            score += 15
+            reasons.append("Recent public listing/service activity (+15)")
         else:
             buyer_type = BuyerType.POTENTIAL
-            score = 45
-            reasons.append("Company operates in a related industry; no direct part link found (+45)")
+            score += 15
+            reasons.append("Related industry activity; no direct part link yet (+15)")
+
+        if _has_company_contact(linked, f.evidence.snippet):
+            score += 10
+            reasons.append("Usable company contact published (+10)")
 
         if country_filter and country.upper() in country_filter:
             score = min(100, score + 5)
@@ -57,7 +87,7 @@ def score_and_classify_buyers(
                 company_name=company,
                 country=country,
                 buyer_type=buyer_type,
-                score=score,
+                score=min(100, score),
                 reasons=reasons,
                 machines_linked=linked,
                 proof_snippet=f.evidence.snippet,
