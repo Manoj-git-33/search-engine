@@ -75,12 +75,36 @@ search-engine/
 
 ---
 
-## Setup & Local Services
+## Quick Setup for a New Machine (One Command)
+
+### Prerequisites
+1. **Python 3.13** (`py -3.13`)
+2. **Docker Desktop** (running, WSL 2 backend)
+3. **Ollama** from [ollama.com](https://ollama.com)
+
+### 1-Command Setup (Windows PowerShell)
+
+```powershell
+git clone -b feature-ui-keerthi https://github.com/Manoj-git-33/search-engine.git
+cd search-engine
+powershell -ExecutionPolicy Bypass -File .\setup_services.ps1
+```
+
+`setup_services.ps1` automatically:
+1. Installs all Python dependencies from `requirements.txt` (including `splink`, `duckdb`, `rapidfuzz`, `reportlab`, `fastapi`, `httpx`).
+2. Creates `.env` from `.env.example` (if missing).
+3. Generates a random `secret_key` into `services/searxng/core-config/settings.yml` and starts **SearXNG** on `http://127.0.0.1:8080`.
+4. Starts **Firecrawl v2** using official prebuilt GHCR images (`services/firecrawl/docker-compose.yml`) on `http://127.0.0.1:3002` — no Go/Rust source build needed.
+5. Pulls **`qwen3.5:4b`** (~3.3 GB) in Ollama if missing.
+
+---
+
+## Manual Setup & Local Services
 
 ### 1. Python Environment
 
 ```powershell
-py -3.13 -m pip install fastapi uvicorn httpx beautifulsoup4 pandas openpyxl reportlab pydantic python-dotenv itsdangerous rapidfuzz splink duckdb
+py -3.13 -m pip install -r requirements.txt
 ```
 
 Copy `.env.example` to `.env` and configure the URLs (never commit `.env` or API keys):
@@ -110,15 +134,20 @@ XAI_API_KEY=
   Verify: `http://127.0.0.1:11434/api/tags`
 
 - **SearXNG (`127.0.0.1:8080`):**
-  Enable `json` format under `search.formats` in `container/core-config/settings.yml`, set `SEARXNG_HOST=127.0.0.1` and `SEARXNG_PORT=8080` in `container/.env`, and run:
   ```powershell
+  cd services/searxng
+  copy .env.example .env
+  mkdir core-config
+  copy settings.template.yml core-config\settings.yml
+  # Replace REPLACE_WITH_RANDOM_64_HEX_SECRET in core-config\settings.yml with a random hex key
   docker compose up -d
   ```
   Verify UI: `http://127.0.0.1:8080/` · Config check: `http://127.0.0.1:8080/config`
 
 - **Firecrawl v2 (`127.0.0.1:3002`):**
-  In the Firecrawl repo, set `USE_DB_AUTHENTICATION=false`, `PORT=3002`, `HOST=0.0.0.0` in `.env` and use either `image: ghcr.io/firecrawl/firecrawl:latest` (recommended) or local build in `docker-compose.yaml`, then run:
   ```powershell
+  cd services/firecrawl
+  copy .env.example .env
   docker compose up -d
   ```
   Verify readiness: `http://127.0.0.1:3002/health/readiness`

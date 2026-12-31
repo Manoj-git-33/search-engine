@@ -1,0 +1,21 @@
+# SearXNG settings template for ElectroMind AI.
+# Run setup_services.ps1 (from repo root) to generate a random secret_key into core-config/settings.yml.
+use_default_settings: true
+
+general:
+  debug: false
+  instance_name: "ElectroMind SearXNG"
+
+search:
+  safe_search: 0
+  formats:
+    - html
+    - json
+
+server:
+  secret_key: "REPLACE_WITH_RANDOM_64_HEX_SECRET"
+  limiter: false
+  image_proxy: true
+
+valkey:
+  url: valkey://valkey:6379/0
