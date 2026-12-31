@@ -58,19 +58,59 @@ DEFAULT_SOURCE_REGISTRY: list[SourceConfig] = [
 ]
 
 
+import re as _re
+
+_VENDOR_NOISE_TOKENS = {
+    "SPS-DRV", "SPS", "FRU", "NTX", "DS", "LPC", "SCC", "SC", "BC", "LP",
+    "NHP", "SPL", "W/O", "ASSY", "KIT", "I", "G", "OPT", "SPARE",
+}
+
+_SPEC_EXPANSIONS = {
+    "RI": "read intensive",
+    "MU": "mixed use",
+    "WI": "write intensive",
+    "SFF": "2.5 inch SFF",
+    "LFF": "3.5 inch LFF",
+    "DRV": "drive",
+    "RDIMM": "ECC RDIMM",
+    "UDIMM": "UDIMM",
+    "LRDIMM": "ECC LRDIMM",
+}
+
+
+def build_open_spec_query(description: str) -> str:
+    """Strip vendor-only spare prefixes/codes to build a brand-agnostic web search query."""
+    if not description or not description.strip():
+        return ""
+    tokens = _re.findall(r"[A-Za-z0-9.+\-/\"]+", description.strip())
+    kept: list[str] = []
+    for tok in tokens:
+        up = tok.upper().strip(",;")
+        if up in _VENDOR_NOISE_TOKENS:
+            continue
+        if up in _SPEC_EXPANSIONS:
+            kept.append(_SPEC_EXPANSIONS[up])
+        elif up.startswith("SPS-"):
+            continue
+        else:
+            kept.append(tok)
+    cleaned = " ".join(kept[:10]).strip()
+    return cleaned
+
+
 def build_multi_queries(part_number: str, description: str = "", manufacturer: str = "") -> list[str]:
-    """Generate 3-4 complementary queries for concurrent multi-source search."""
+    """Generate complementary open whole-internet queries (never restricted to specific websites)."""
     pn = (part_number or "").strip()
-    desc = " ".join((description or "").split()[:10])
-    mfg = (manufacturer or "").strip()
-    queries = [f'"{pn}"']
-    if desc:
-        queries.append(f"{pn} {desc}")
-    if mfg:
-        queries.append(f"{mfg} {pn} price stock")
+    open_spec = build_open_spec_query(description)
+    queries = [f'"{pn}" price buy']
+    if open_spec:
+        queries.append(f"{pn} {open_spec}")
+        queries.append(f"{open_spec} enterprise price buy")
+        queries.append(f"{open_spec} alternative equivalent price")
+    elif manufacturer:
+        queries.append(f"{manufacturer.strip()} {pn} price stock")
     else:
-        queries.append(f"{pn} price stock OR datasheet")
-    queries.append(f'"{pn}" (amazon OR ebay OR newegg OR mouser OR hpe OR dell OR serversupply)')
+        queries.append(f"{pn} price stock datasheet equivalent")
     return list(dict.fromkeys(q for q in queries if q.strip()))
 
 

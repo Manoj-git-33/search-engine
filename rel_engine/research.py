@@ -20,6 +20,7 @@ _SSL_CTX = ssl.create_default_context()
 
 from rel_engine.collectors.firecrawl import FirecrawlClient
 from rel_engine.collectors.searxng import SearXNGClient
+from rel_engine.multi_search import build_open_spec_query
 from rel_engine.models import (
     PartInput,
     RawFactClaim,
@@ -684,12 +685,16 @@ class LiveResearchProvider(ResearchProvider):
         base_query = build_safe_query(part)
         pn = part.part_number.strip()
         desc = part.description.strip()
+        open_spec = build_open_spec_query(desc)
         queries = [
             base_query,
-            f'"{pn}" price stock supplier OR datasheet OR manufacturer',
+            f'"{pn}" price buy stock supplier',
         ]
-        if desc and len(desc) >= 6:
-            queries.append(f'"{desc}" part number OR equivalent OR price')
+        if open_spec and len(open_spec) >= 6:
+            queries.append(f"{open_spec} price buy")
+            queries.append(f"{open_spec} alternative equivalent price")
+        elif desc and len(desc) >= 6:
+            queries.append(f"{desc} equivalent OR alternative OR price")
         pages: dict[str, str] = {}
         claims: list[RawFactClaim] = []
         serper_snippets: dict[str, tuple[str, str]] = {}
@@ -765,7 +770,18 @@ class LiveResearchProvider(ResearchProvider):
                 fetch_notes.append(type(exc).__name__)
                 return None
 
-        candidates = ordered_urls[:6]
+        # Keep domain diversity across the whole internet (max 2 URLs per domain, up to 10 total)
+        diverse_urls: list[str] = []
+        domain_counts: dict[str, int] = {}
+        for u in ordered_urls:
+            dom = urlparse(u).netloc.lower().replace("www.", "")
+            if domain_counts.get(dom, 0) >= 2:
+                continue
+            domain_counts[dom] = domain_counts.get(dom, 0) + 1
+            diverse_urls.append(u)
+            if len(diverse_urls) >= 10:
+                break
+        candidates = diverse_urls or ordered_urls[:8]
         fetched_docs: list[tuple[str, str, str]] = []
         if candidates:
             with ThreadPoolExecutor(max_workers=min(6, len(candidates))) as pool:
@@ -780,7 +796,7 @@ class LiveResearchProvider(ResearchProvider):
         page_docs_for_ai: list[tuple[str, str, str]] = []
         for url, title, text in fetched_docs[: self.max_pages]:
             pages[url] = text
-            claims.extend(self._extract_deterministic(part.part_number, url, title, text))
+            claims.extend(self._extract_deterministic(part.part_number, url, title, text, description=part.description))
             page_docs_for_ai.append((url, title, text[:2500]))
 
         # Always extract from Serper's live Google snippets for all remaining URLs
@@ -793,7 +809,7 @@ class LiveResearchProvider(ResearchProvider):
                 pages[url] = text
                 snippet_docs.append((url, title, text))
                 claims.extend(
-                    self._extract_deterministic(part.part_number, url, title, text)
+                    self._extract_deterministic(part.part_number, url, title, text, description=part.description)
                 )
 
         # Single combined Gemini call across fetched pages + Serper snippets (1 call per part max)
@@ -1043,30 +1059,36 @@ class LiveResearchProvider(ResearchProvider):
             return []
 
     def _search_duckduckgo(self, query: str) -> list[str]:
+        merged: list[str] = []
+        statuses: list[str] = []
         searx_url = os.environ.get("SEARXNG_URL", "").strip()
         if searx_url:
-            sx_client = SearXNGClient(base_url=searx_url, timeout=4.0, max_retries=2)
+            sx_client = SearXNGClient(base_url=searx_url, timeout=5.0, max_retries=2)
             sx_hits = sx_client.search(query, count=12)
             if sx_hits:
                 cache = getattr(self, "_serper_cache", None)
                 ts_map = getattr(self, "_fetched_at_map", None)
-                links: list[str] = []
                 for h in sx_hits:
-                    if h.url not in links:
-                        links.append(h.url)
+                    if h.url not in merged:
+                        merged.append(h.url)
                     if isinstance(cache, dict) and h.url not in cache:
                         cache[h.url] = (h.title, h.snippet)
                     if isinstance(ts_map, dict) and h.url not in ts_map:
                         ts_map[h.url] = h.fetched_at
-                self._last_search_status = "searxng=200"
-                return links
+                statuses.append(f"searxng={len(sx_hits)}")
 
         serper_key = os.environ.get("SERPER_API_KEY")
-        if serper_key:
-            urls = self._search_google_serper(query, serper_key)
-            if urls:
-                self._last_search_status = "google_serper=200"
-                return urls
+        if serper_key and len(merged) < 10:
+            s_urls = self._search_google_serper(query, serper_key)
+            if s_urls:
+                for u in s_urls:
+                    if u not in merged:
+                        merged.append(u)
+                statuses.append(f"google_serper={len(s_urls)}")
+
+        if merged:
+            self._last_search_status = ", ".join(statuses)
+            return merged
 
         cse_key = os.environ.get("GOOGLE_CSE_API_KEY")
         cse_id = os.environ.get("GOOGLE_CSE_ID")
@@ -1128,12 +1150,124 @@ class LiveResearchProvider(ResearchProvider):
             return re.search(pattern, text, re.IGNORECASE)
         return None
 
+    @staticmethod
+    def _extract_spec_tokens(description: str) -> list[str]:
+        low = (description or "").lower()
+        toks = re.findall(r"\b(?:\d+(?:\.\d+)?(?:tb|gb|mb|mhz|ghz|w|v)|nvme|sata|sas|pcie|ssd|hdd|ddr[345]|rdimm|udimm|lrdimm|sff|lff|bearing|valve|sensor|motor|plc|relay|psu)\b", low)
+        return list(dict.fromkeys(toks))
+
+    @staticmethod
+    def _is_title_relevant(description: str, title: str, text: str) -> bool:
+        desc_tokens = LiveResearchProvider._extract_spec_tokens(description)
+        if not desc_tokens:
+            return True
+        hay = f"{title} {text[:350]}".lower()
+        # Reject glaringly unrelated collisions like "Hewlett Packard Hose" for an SSD
+        if any(bad in title.lower() for bad in ("hose", "gasket", "shirt", "apparel", "toy")) and not any(t in hay for t in desc_tokens):
+            return False
+        matched = sum(1 for t in desc_tokens if t in hay)
+        return matched >= 1
+
     def _extract_deterministic(
-        self, part_number: str, url: str, title: str, text: str
+        self, part_number: str, url: str, title: str, text: str, description: str = ""
     ) -> list[RawFactClaim]:
         claims: list[RawFactClaim] = []
+        authority, root_domain = classify_source_authority(url)
+        known_oems_all = {
+            "Hewlett Packard Enterprise": ("Hewlett Packard Enterprise (HPE)", "US", "https://www.hpe.com"),
+            "HPE": ("Hewlett Packard Enterprise (HPE)", "US", "https://www.hpe.com"),
+            "Dell": ("Dell Technologies", "US", "https://www.dell.com"),
+            "Lenovo": ("Lenovo", "China/US", "https://www.lenovo.com"),
+            "Samsung": ("Samsung Electronics", "South Korea", "https://www.samsung.com"),
+            "Micron": ("Micron Technology", "US", "https://www.micron.com"),
+            "Intel": ("Intel Corporation", "US", "https://www.intel.com"),
+            "Solidigm": ("Solidigm", "US", "https://www.solidigm.com"),
+            "Kioxia": ("Kioxia Corporation", "Japan", "https://www.kioxia.com"),
+            "Seagate": ("Seagate Technology", "US", "https://www.seagate.com"),
+            "Western Digital": ("Western Digital", "US", "https://www.westerndigital.com"),
+            "Toshiba": ("Toshiba", "Japan", "https://www.toshiba.com"),
+            "Kingston": ("Kingston Technology", "US", "https://www.kingston.com"),
+            "SK Hynix": ("SK Hynix", "South Korea", "https://www.skhynix.com"),
+            "HGST": ("HGST / Western Digital", "US", "https://www.westerndigital.com"),
+            "SanDisk": ("SanDisk", "US", "https://www.sandisk.com"),
+            "Crucial": ("Crucial / Micron", "US", "https://www.crucial.com"),
+            "Transcend": ("Transcend Information", "Taiwan", "https://www.transcend-info.com"),
+            "Cisco": ("Cisco Systems", "US", "https://www.cisco.com"),
+            "Supermicro": ("Supermicro", "US", "https://www.supermicro.com"),
+            "NVIDIA": ("NVIDIA Corporation", "US", "https://www.nvidia.com"),
+            "Broadcom": ("Broadcom Inc.", "US", "https://www.broadcom.com"),
+            "AMD": ("AMD", "US", "https://www.amd.com"),
+            "Fujitsu": ("Fujitsu", "Japan", "https://www.fujitsu.com"),
+            "IBM": ("IBM", "US", "https://www.ibm.com"),
+            "NetApp": ("NetApp", "US", "https://www.netapp.com"),
+            "Siemens": ("Siemens AG", "Germany", "https://www.siemens.com"),
+            "SKF": ("SKF Group", "Sweden", "https://www.skf.com"),
+            "ABB": ("ABB Ltd", "Switzerland", "https://new.abb.com"),
+            "Schneider": ("Schneider Electric", "France", "https://www.se.com"),
+            "Allen-Bradley": ("Rockwell Automation", "US", "https://www.rockwellautomation.com"),
+            "Omron": ("Omron Corporation", "Japan", "https://www.omron.com"),
+            "Festo": ("Festo SE", "Germany", "https://www.festo.com"),
+            "Bosch": ("Robert Bosch GmbH", "Germany", "https://www.bosch.com"),
+            "Honeywell": ("Honeywell", "US", "https://www.honeywell.com"),
+            "Eaton": ("Eaton", "Ireland/US", "https://www.eaton.com"),
+            "Keyence": ("Keyence", "Japan", "https://www.keyence.com"),
+            "Mitsubishi": ("Mitsubishi Electric", "Japan", "https://www.mitsubishielectric.com"),
+            "Danfoss": ("Danfoss", "Denmark", "https://www.danfoss.com"),
+            "Panasonic": ("Panasonic", "Japan", "https://www.panasonic.com"),
+        }
+
         pn_match = self._find_part_match(part_number, text)
         if not pn_match:
+            # Open whole-internet alternative matching: capture cross-brand equivalent products with prices
+            spec_toks = self._extract_spec_tokens(description)
+            hay = f"{title} {text}".lower()
+            matched_specs = [t for t in spec_toks if t in hay]
+            if len(spec_toks) >= 2 and len(matched_specs) >= 2:
+                price_m = re.search(
+                    r"((?:USD|EUR|GBP|INR|US\$|\$|€|£)\s?\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|(?:USD|EUR|GBP|INR|US\$|\$|€|£)\s?\d+(?:\.\d{1,2})?)",
+                    text,
+                )
+                if price_m:
+                    raw_p = price_m.group(1)
+                    num_s = re.sub(r"[^0-9.]", "", raw_p)
+                    try:
+                        num_v = float(num_s) if num_s else 0.0
+                    except ValueError:
+                        num_v = 0.0
+                    if num_v > 0:
+                        alt_mfg = "Unknown"
+                        for kw, (oname, _, _) in known_oems_all.items():
+                            if re.search(rf"\b{re.escape(kw)}\b", f"{title} {text[:250]}", re.IGNORECASE):
+                                alt_mfg = oname
+                                break
+                        alt_title = title.split("|")[0].split(" - ")[0].strip()[:80]
+                        p_s = max(0, price_m.start() - 35)
+                        p_e = min(len(text), price_m.end() + 75)
+                        dom = urlparse(url).netloc.replace("www.", "")
+                        claims.append(
+                            RawFactClaim(
+                                category="alternative",
+                                field_name="alternative",
+                                value={
+                                    "part_number": alt_title,
+                                    "manufacturer": alt_mfg,
+                                    "reason": f"Equivalent spec match ({', '.join(matched_specs[:4])}) — {raw_p} at {dom}",
+                                },
+                                evidence=SourceEvidence(
+                                    source_url=url,
+                                    source_title=title,
+                                    snippet=text[p_s:p_e].strip(),
+                                    fetched_at=getattr(self, "_fetched_at_map", {}).get(url, utc_now_iso()),
+                                    domain_type="public",
+                                    authority_tier=authority,
+                                    source_domain=root_domain,
+                                ),
+                            )
+                        )
+            return claims
+
+        if description and not self._is_title_relevant(description, title, text):
+            # Ignore obvious part-number collisions like "Hewlett Packard Hose" for an SSD
             return claims
 
         pn_idx = pn_match.start()
@@ -1158,7 +1292,7 @@ class LiveResearchProvider(ResearchProvider):
         is_bare_pn = re.sub(r"[^A-Za-z0-9]", "", clean_title).lower() == re.sub(
             r"[^A-Za-z0-9]", "", part_number
         ).lower()
-        if clean_title and not is_bare_pn:
+        if clean_title and not is_bare_pn and (not description or self._is_title_relevant(description, clean_title, snippet)):
             claims.append(
                 RawFactClaim(
                     category="part_detail",
@@ -1326,7 +1460,7 @@ class LiveResearchProvider(ResearchProvider):
         oem_window_start = max(0, pn_idx - 120)
         oem_window_end = min(len(text), pn_idx + 120)
         oem_scope = f"{title} {text[oem_window_start:oem_window_end]}"
-        for kw, (oem_name, oem_country, oem_site) in known_oems.items():
+        for kw, (oem_name, oem_country, oem_site) in known_oems_all.items():
             m_oem = re.search(rf"\b{re.escape(kw)}\b", oem_scope, re.IGNORECASE)
             if m_oem:
                 # Find the exact snippet inside `text` so verification passes
