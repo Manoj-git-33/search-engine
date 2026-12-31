@@ -203,6 +203,9 @@ def ingest_file(file_path: str | Path) -> IngestResult:
         pn = row[pn_idx].strip() if pn_idx < len(row) else ""
         desc = row[desc_idx].strip() if (desc_idx is not None and desc_idx < len(row)) else ""
 
+        if pn.strip().upper().rstrip(":") in {"TOTAL", "GRAND TOTAL", "SUBTOTAL", "SUB-TOTAL", "SUM", "SUMMARY"}:
+            continue
+
         if not pn:
             issues.append(
                 IngestIssue(

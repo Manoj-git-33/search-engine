@@ -29,6 +29,12 @@ from rich.panel import Panel
 from rich.table import Table
 
 from rel_engine.models import BuyerType, PartResearchResult, SensitiveRecord
+from rel_engine.pricing import (
+    USD_TO_EUR_RATE as _SHARED_USD_TO_EUR_RATE,
+    parse_amount as _shared_parse_amount,
+    parse_price_with_currency as _shared_parse_price,
+    to_eur as _shared_to_eur,
+)
 
 if TYPE_CHECKING:
     from rel_engine.storage import Storage
@@ -275,14 +281,9 @@ def _parse_supplier_prices(result: PartResearchResult) -> list[tuple[float, str,
         raw = s.asking_price or ""
         if "unavailable" in raw.lower() or "not found" in raw.lower():
             continue
-        num_str = re.sub(r"[^0-9.]", "", raw)
-        if num_str:
-            try:
-                val = float(num_str)
-                if val > 0:
-                    prices.append((val, raw, s.supplier_name))
-            except ValueError:
-                continue
+        amt, _, matched_raw = _shared_parse_price(raw)
+        if amt is not None and amt > 0:
+            prices.append((amt, matched_raw or raw, s.supplier_name))
     prices.sort(key=lambda x: x[0])
     return prices
 
@@ -348,30 +349,20 @@ def build_rel_summary_rows(
         prices = _parse_supplier_prices(r)
         internal_qty = (sens.extra.get("QTY") or sens.extra.get("qty")) if sens else None
         qty_val = internal_qty or _public_stock_summary(r)
-        if show_sensitive and sens is not None and (sens.cost or sens.sales):
-            cost_val = sens.cost or (f"{prices[0][1]} (Lowest public)" if prices else "Not found")
-            sales_val = sens.sales or (f"{prices[-1][1]} (Highest public)" if prices else "Not found")
+        if show_sensitive and sens is not None:
+            cost_val = sens.cost or ""
+            sales_val = sens.sales or ""
         elif sens is not None and (sens.cost or sens.sales):
             cost_val = "Restricted (Admin only)"
             sales_val = "Restricted (Admin only)"
         else:
-            if prices:
-                cost_lines = [f"{sup}: {raw_p}" for _, raw_p, sup in prices]
-                cost_val = "\n".join(cost_lines)
-            else:
-                cost_val = "Not found"
+            cost_val = ""
             sold_notes = [
                 f"{s.condition} @ {s.asking_price} ({s.supplier_name})"
                 for s in r.suppliers
                 if s.condition and ("sold" in s.condition.lower() or "procured" in s.condition.lower())
             ]
-            if sold_notes:
-                sales_val = " | ".join(sold_notes)
-            elif prices:
-                active_lines = [f"{sup}: {raw_p}" for _, raw_p, sup in prices[:5]]
-                sales_val = "Unit sales volume: Not published by OEM\nActive selling listings:\n" + "\n".join(active_lines)
-            else:
-                sales_val = "Unit sales volume: Not published by OEM"
+            sales_val = " | ".join(sold_notes) if sold_notes else ""
 
         base_name = r.details.product_name if r.details.product_name != "Not found" else (r.original_description or "Not found")
         specs = r.details.specifications if r.details.specifications != "Not found" else ""
@@ -400,11 +391,7 @@ def build_rel_summary_rows(
             ]
             buyers_str = "\n".join(buyer_lines)
         elif r.suppliers:
-            dealer_lines = [f"{s.supplier_name} (Source: {s.source_url})" for s in r.suppliers[:10]]
-            buyers_str = (
-                "Private End-Buyers: Not publicly disclosed\n"
-                "Active Dealers/Brokers handling this part:\n" + "\n".join(dealer_lines)
-            )
+            buyers_str = "Not public; see Potential Buyers tab"
         else:
             buyers_str = "Not found (Insufficient public buyer/contact evidence)"
 
@@ -451,40 +438,14 @@ def _parse_numeric(raw_val: object) -> Optional[float]:
     s = str(raw_val).strip()
     if not s or s.lower() in {"not found", "not confirmed", "none", "nan", "-"}:
         return None
-    m = re.search(r"(\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)", s)
-    if not m:
-        return None
-    try:
-        return float(m.group(1).replace(",", ""))
-    except ValueError:
-        return None
+    return _shared_parse_amount(s)
 
 
 def _price_to_eur(raw_price: str) -> Optional[float]:
     if not raw_price:
         return None
-    m = re.search(
-        r"(USD|EUR|GBP|INR|US\$|\$|€|£|₹)\s?(\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)",
-        str(raw_price),
-    )
-    if not m:
-        return None
-    cur, num_s = m.group(1), m.group(2)
-    try:
-        val = float(num_s.replace(",", ""))
-    except ValueError:
-        return None
-    if val <= 0:
-        return None
-    if cur in ("€", "EUR"):
-        eur = val
-    elif cur in ("£", "GBP"):
-        eur = val * GBP_TO_EUR_RATE
-    elif cur in ("₹", "INR"):
-        eur = val * INR_TO_EUR_RATE
-    else:
-        eur = val * USD_TO_EUR_RATE
-    return round(eur, 2)
+    amt, cur, _ = _shared_parse_price(raw_price)
+    return _shared_to_eur(amt, cur)
 
 
 def _lowest_resale_eur(result: PartResearchResult) -> Optional[float]:

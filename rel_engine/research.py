@@ -20,7 +20,14 @@ _SSL_CTX = ssl.create_default_context()
 
 from rel_engine.collectors.firecrawl import FirecrawlClient
 from rel_engine.collectors.searxng import SearXNGClient
-from rel_engine.multi_search import build_open_spec_query
+from rel_engine.hybrid_verify import exact_part_number_match
+from rel_engine.multi_search import build_multi_queries, build_open_spec_query, parallel_discover
+from rel_engine.pricing import (
+    detect_pack_size,
+    extract_jsonld_product,
+    find_all_prices,
+    format_currency_amount,
+)
 from rel_engine.models import (
     PartInput,
     RawFactClaim,
@@ -674,7 +681,7 @@ class LiveResearchProvider(ResearchProvider):
 
     name = "live"
 
-    def __init__(self, timeout: float = 3.5, max_pages: int = 3) -> None:
+    def __init__(self, timeout: float = 10.0, max_pages: int = 10) -> None:
         self.timeout = timeout
         self.max_pages = max_pages
         self._gemini_down = False
@@ -690,6 +697,9 @@ class LiveResearchProvider(ResearchProvider):
             base_query,
             f'"{pn}" price buy stock supplier',
         ]
+        queries.append(f'"{pn}" option part number')
+        queries.append(f'"{pn}" datasheet')
+        queries.append(f'"{pn}" price refurbished')
         if open_spec and len(open_spec) >= 6:
             queries.append(f"{open_spec} price buy")
             queries.append(f"{open_spec} alternative equivalent price")
@@ -708,6 +718,8 @@ class LiveResearchProvider(ResearchProvider):
         }
         self._serper_cache: dict[str, tuple[str, str]] = {}
         self._fetched_at_map: dict[str, str] = {}
+        self._jsonld_cache: dict[str, dict[str, Any]] = {}
+        self._target_countries = [c.strip().lower() for c in (countries or ["us"]) if c.strip()][:4] or ["us"]
         for q in queries:
             assert_no_sensitive_leak(q, part.sensitive)
         urls: list[str] = []
@@ -716,6 +728,15 @@ class LiveResearchProvider(ResearchProvider):
                 for u in found_urls:
                     if u not in urls:
                         urls.append(u)
+        try:
+            pd_hits = parallel_discover(build_multi_queries(pn, desc), max_results=12)
+            for hit in pd_hits:
+                if hit.url and hit.url not in urls:
+                    urls.append(hit.url)
+                if hit.url and hit.url not in self._serper_cache:
+                    self._serper_cache[hit.url] = (hit.title, hit.snippet)
+        except Exception:
+            pass
         serper_snippets = dict(self._serper_cache)
 
         # Sort URLs by authority tier first so OEM & authorized distributors are always checked first
@@ -750,6 +771,9 @@ class LiveResearchProvider(ResearchProvider):
                             return (target_url, ftitle, f"{ftitle}. {fr.markdown}")
                     fetch_notes.append(f"{resp.status_code}")
                     return None
+                jsonld = extract_jsonld_product(resp.text)
+                if jsonld:
+                    self._jsonld_cache[target_url] = jsonld
                 soup = BeautifulSoup(resp.text, "html.parser")
                 title = (soup.title.string or "").strip() if soup.title else target_url
                 meta_desc_tag = soup.find("meta", attrs={"name": "description"})
@@ -979,14 +1003,14 @@ class LiveResearchProvider(ResearchProvider):
             return href
         return None
 
-    def _search_google_serper(self, query: str, api_key: str) -> list[str]:
+    def _search_google_serper(self, query: str, api_key: str, gl: str = "us") -> list[str]:
         for attempt in range(2):
             try:
                 with httpx.Client(verify=_SSL_CTX, timeout=max(10.0, self.timeout)) as client:
                     resp = client.post(
                         "https://google.serper.dev/search",
                         headers={"X-API-KEY": api_key, "Content-Type": "application/json"},
-                        json={"q": query, "gl": "us", "hl": "en", "num": 15},
+                        json={"q": query, "gl": gl, "hl": "en", "num": 15},
                     )
                 if resp.status_code == 200:
                     data = resp.json()
@@ -1078,13 +1102,18 @@ class LiveResearchProvider(ResearchProvider):
                 statuses.append(f"searxng={len(sx_hits)}")
 
         serper_key = os.environ.get("SERPER_API_KEY")
-        if serper_key and len(merged) < 10:
-            s_urls = self._search_google_serper(query, serper_key)
-            if s_urls:
-                for u in s_urls:
-                    if u not in merged:
-                        merged.append(u)
-                statuses.append(f"google_serper={len(s_urls)}")
+        if serper_key and len(merged) < 12:
+            target_gls = getattr(self, "_target_countries", ["us"])[:3]
+            for gl in target_gls:
+                gl_code = "gb" if gl == "uk" else gl
+                s_urls = self._search_google_serper(query, serper_key, gl=gl_code)
+                if s_urls:
+                    for u in s_urls:
+                        if u not in merged:
+                            merged.append(u)
+                    statuses.append(f"serper_{gl_code}={len(s_urls)}")
+                if len(merged) >= 15:
+                    break
 
         if merged:
             self._last_search_status = ", ".join(statuses)
@@ -1140,15 +1169,12 @@ class LiveResearchProvider(ResearchProvider):
         return urls
 
     def _find_part_match(self, part_number: str, text: str) -> re.Match[str] | None:
-        """Match part number even if spaces/hyphens differ slightly."""
-        exact = re.search(re.escape(part_number), text, re.IGNORECASE)
-        if exact:
-            return exact
-        compact = re.sub(r"[^A-Za-z0-9]", "", part_number)
-        if len(compact) >= 5:
-            pattern = r"[-_\s]*".join(re.escape(ch) for ch in compact)
-            return re.search(pattern, text, re.IGNORECASE)
-        return None
+        """Strict boundary-preserving exact part match (P36649-001 != P36649-001-02)."""
+        pn = (part_number or "").strip()
+        if not pn or not text or not exact_part_number_match(pn, text):
+            return None
+        pattern = re.compile(rf"(?<![A-Za-z0-9\-/]){re.escape(pn)}(?![A-Za-z0-9\-/])", re.IGNORECASE)
+        return pattern.search(text)
 
     @staticmethod
     def _extract_spec_tokens(description: str) -> list[str]:
@@ -1223,17 +1249,9 @@ class LiveResearchProvider(ResearchProvider):
             hay = f"{title} {text}".lower()
             matched_specs = [t for t in spec_toks if t in hay]
             if len(spec_toks) >= 2 and len(matched_specs) >= 2:
-                price_m = re.search(
-                    r"((?:USD|EUR|GBP|INR|US\$|\$|€|£)\s?\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|(?:USD|EUR|GBP|INR|US\$|\$|€|£)\s?\d+(?:\.\d{1,2})?)",
-                    text,
-                )
-                if price_m:
-                    raw_p = price_m.group(1)
-                    num_s = re.sub(r"[^0-9.]", "", raw_p)
-                    try:
-                        num_v = float(num_s) if num_s else 0.0
-                    except ValueError:
-                        num_v = 0.0
+                alt_prices = find_all_prices(text)
+                if alt_prices:
+                    ps, pe, num_v, cur_c, raw_p = alt_prices[0]
                     if num_v > 0:
                         alt_mfg = "Unknown"
                         for kw, (oname, _, _) in known_oems_all.items():
@@ -1241,8 +1259,8 @@ class LiveResearchProvider(ResearchProvider):
                                 alt_mfg = oname
                                 break
                         alt_title = title.split("|")[0].split(" - ")[0].strip()[:80]
-                        p_s = max(0, price_m.start() - 35)
-                        p_e = min(len(text), price_m.end() + 75)
+                        p_s = max(0, ps - 35)
+                        p_e = min(len(text), pe + 75)
                         dom = urlparse(url).netloc.replace("www.", "")
                         claims.append(
                             RawFactClaim(
@@ -1362,15 +1380,20 @@ class LiveResearchProvider(ResearchProvider):
                 )
             )
 
-        # Detect matching / alternative part numbers (e.g. 868845-001-AM, 838087-B21, cross-refs)
+        # Strip customer review/comment sections so review mentions never become matching numbers
+        main_text_for_alts = re.split(
+            r"\b(?:customer\s+reviews?|buyer\s+reviews?|verified\s+purchase|q&a|user\s+comments?)\b",
+            text,
+            maxsplit=1,
+            flags=re.IGNORECASE,
+        )[0]
         alt_patterns = [
-            re.compile(rf"\b({re.escape(part_number)}-[A-Z0-9]{{1,5}})\b", re.IGNORECASE),
-            re.compile(r"\b(\d{6}-(?:B21|001|S21|K21|L21|191|591))\b", re.IGNORECASE),
-            re.compile(r"(?:replaces|equivalent|alternative|cross[- ]?ref(?:erence)?)[:\s]+([A-Z0-9\-]{5,22})", re.IGNORECASE),
+            re.compile(r"(?:replaces|equivalent|alternative|cross[- ]?ref(?:erence)?|option\s+(?:part|no|number)|supersedes|spare\s+part)[:\s#]+([A-Z0-9]{4,8}-(?:B21|001|S21|K21|L21|X21|191|591))", re.IGNORECASE),
+            re.compile(r"(?:replaces|equivalent|alternative|cross[- ]?ref(?:erence)?|option\s+(?:part|no|number)|supersedes)[:\s#]+([A-Z0-9\-]{6,22})", re.IGNORECASE),
         ]
         seen_alts: set[str] = set()
         for pat in alt_patterns:
-            for m_alt in pat.finditer(text):
+            for m_alt in pat.finditer(main_text_for_alts):
                 alt_pn = m_alt.group(1).strip().upper()
                 if alt_pn == part_number.strip().upper() or alt_pn in seen_alts:
                     continue
@@ -1507,27 +1530,33 @@ class LiveResearchProvider(ResearchProvider):
                     )
                     break
 
-        # Detect supplier price & stock (ignore $0 / €0 bogus prices)
-        price_match = re.search(
-            r"((?:USD|EUR|GBP|INR|US\$|\$|€|£)\s?\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|(?:USD|EUR|GBP|INR|US\$|\$|€|£)\s?\d+(?:\.\d{1,2})?)",
-            text,
+        # Detect supplier price & stock: prefer schema.org/Product JSON-LD first, then price nearest exact PN
+        domain = urlparse(url).netloc.replace("www.", "")
+        supplier_label = domain.split(".")[0].capitalize() if domain else clean_title[:45]
+        if domain:
+            supplier_label = f"{supplier_label} ({domain})"
+        jld = getattr(self, "_jsonld_cache", {}).get(url) or {}
+        jld_matches_pn = bool(
+            jld
+            and (
+                exact_part_number_match(part_number, str(jld.get("mpn", "")))
+                or exact_part_number_match(part_number, str(jld.get("sku", "")))
+                or exact_part_number_match(part_number, str(jld.get("name", "")))
+            )
         )
-        if price_match:
-            raw_price = price_match.group(1)
-            numeric_str = re.sub(r"[^0-9.]", "", raw_price)
-            try:
-                numeric_val = float(numeric_str) if numeric_str else 0.0
-            except ValueError:
-                numeric_val = 0.0
-            p_start = max(0, price_match.start() - 40)
-            p_end = min(len(text), price_match.end() + 80)
-            domain = urlparse(url).netloc.replace("www.", "")
-            supplier_label = domain.split(".")[0].capitalize() if domain else clean_title[:45]
-            if domain:
-                supplier_label = f"{supplier_label} ({domain})"
-            stock_match = re.search(r"(?<![\-\w])(\d{1,5}\s+(?:in stock|available|units)|in[- ]stock)", text, re.IGNORECASE)
-            sold_match = re.search(r"(\d+\+?\s+sold|\d+\s+units\s+(?:sold|procured))", text, re.IGNORECASE)
-            cond_val = sold_match.group(1) if sold_match else "Not found"
+        stock_match = re.search(r"(?<![\-\w])(\d{1,5}\s+(?:in stock|available|units)|in[- ]stock)", text, re.IGNORECASE)
+        sold_match = re.search(r"(\d+\+?\s+sold|\d+\s+units\s+(?:sold|procured))", text, re.IGNORECASE)
+        cond_val = sold_match.group(1) if sold_match else (jld.get("condition") or "Not found") if jld_matches_pn else "Not found"
+        stock_val = (jld.get("availability") if jld_matches_pn and jld.get("availability") else None) or (stock_match.group(1) if stock_match else "Not found")
+
+        if jld_matches_pn and jld.get("price") and jld.get("currency"):
+            amt = float(jld["price"])
+            cur = str(jld["currency"]).upper()
+            pack_n = detect_pack_size(f"{jld.get('name', '')} {title} {text[max(0, pn_idx-60):pn_idx+180]}")
+            unit_amt = round(amt / pack_n, 2) if pack_n > 1 else amt
+            asking = format_currency_amount(unit_amt, cur)
+            if pack_n > 1:
+                cond_val = f"Pack of {pack_n} ({format_currency_amount(amt, cur)} lot)"
             claims.append(
                 RawFactClaim(
                     category="supplier",
@@ -1535,13 +1564,54 @@ class LiveResearchProvider(ResearchProvider):
                     value={
                         "supplier_name": supplier_label,
                         "country": "Not found",
-                        "asking_price": raw_price if numeric_val > 0 else "Price unavailable",
+                        "asking_price": asking,
                         "condition": cond_val,
-                        "stock": stock_match.group(1) if stock_match else "Not found",
+                        "stock": stock_val,
                     },
-                    evidence=_ev("supplier", text[p_start:p_end].strip()),
+                    evidence=_ev("supplier", snippet),
                 )
             )
+        else:
+            win_start = max(0, pn_idx - 120)
+            win_end = min(len(text), pn_idx + 280)
+            all_p = find_all_prices(text[win_start:win_end])
+            if not all_p:
+                win_start = max(0, pn_idx - 250)
+                win_end = min(len(text), pn_idx + 500)
+                all_p = find_all_prices(text[win_start:win_end])
+            if all_p:
+                local_pn_pos = pn_idx - win_start
+                def _price_score(item: tuple[int, int, float, str, str]) -> tuple[int, int]:
+                    ps, pe, _, _, _ = item
+                    ctx = text[max(0, win_start + ps - 30) : min(len(text), win_start + pe + 30)].lower()
+                    is_noise = 1 if any(w in ctx for w in ("shipping", "delivery", "freight", "cable", "screw", "bracket")) and "cable" not in description.lower() else 0
+                    return (is_noise, abs(ps - local_pn_pos))
+                picked = min(all_p, key=_price_score)
+                ps, pe, amt, cur, raw_p = picked
+                abs_s = win_start + ps
+                abs_e = win_start + pe
+                p_start = max(0, abs_s - 45)
+                p_end = min(len(text), abs_e + 85)
+                p_ctx = text[max(0, abs_s - 80) : min(len(text), abs_e + 80)]
+                pack_n = detect_pack_size(f"{title} {p_ctx}")
+                unit_amt = round(amt / pack_n, 2) if pack_n > 1 else amt
+                asking = format_currency_amount(unit_amt, cur) if pack_n > 1 else raw_p
+                if pack_n > 1:
+                    cond_val = f"Pack of {pack_n} ({raw_p} lot)"
+                claims.append(
+                    RawFactClaim(
+                        category="supplier",
+                        field_name="supplier",
+                        value={
+                            "supplier_name": supplier_label,
+                            "country": "Not found",
+                            "asking_price": asking,
+                            "condition": cond_val,
+                            "stock": stock_val,
+                        },
+                        evidence=_ev("supplier", text[p_start:p_end].strip()),
+                    )
+                )
 
         # Strict buyer detection: require a legal entity suffix + genuine procurement/usage signal
         nav_noise = ("view all", "white box", "switches", "accessories", "monitors", "trusted supplier", "shipping", "menu")

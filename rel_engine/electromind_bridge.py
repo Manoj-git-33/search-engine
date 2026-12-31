@@ -21,7 +21,9 @@ from pydantic import BaseModel, Field
 from rapidfuzz import fuzz
 
 from rel_engine.models import PartResearchResult, SensitiveRecord
+from rel_engine.extractor import SCHEMA_INSTRUCTIONS, SYSTEM_PROMPT
 from rel_engine.multi_search import DiscoveryOutcome, build_multi_queries
+from rel_engine.pricing import parse_price_with_currency, to_usd
 
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3.5:4b")
@@ -99,13 +101,21 @@ class ElectroMindAnalysis(BaseModel):
     price_recommendation: str = "Collect verified offers for pricing recommendation."
 
 
-def _ask_qwen_json(prompt: str, timeout: float = 10.0) -> Optional[dict[str, Any]]:
-    """Call local Ollama Qwen 3.5 4B (`localhost:11434`); return None quickly if offline."""
+def _ask_qwen_json(prompt: str, timeout: Optional[float] = None) -> Optional[dict[str, Any]]:
+    """Call local Ollama Qwen 3.5 4B (`localhost:11434`) with deterministic extraction options."""
+    eff_timeout = timeout if timeout is not None else float(os.getenv("OLLAMA_TIMEOUT", "120"))
     try:
         r = httpx.post(
             f"{OLLAMA_URL}/api/generate",
-            json={"model": OLLAMA_MODEL, "prompt": prompt, "stream": False, "format": "json"},
-            timeout=timeout,
+            json={
+                "model": OLLAMA_MODEL,
+                "prompt": prompt,
+                "stream": False,
+                "format": "json",
+                "think": False,
+                "options": {"temperature": 0, "num_ctx": 8192},
+            },
+            timeout=eff_timeout,
         )
         if r.status_code != 200:
             return None
@@ -175,21 +185,19 @@ def _normalize_mfg(raw: Optional[str]) -> Optional[str]:
 def _parse_usd(raw_price: Optional[str]) -> Optional[float]:
     if not raw_price or raw_price == "Not found":
         return None
-    m = re.search(r"(\d[\d,]*(?:\.\d{1,2})?)", raw_price)
-    if not m:
-        return None
-    try:
-        val = float(m.group(1).replace(",", ""))
-    except ValueError:
-        return None
-    low = raw_price.lower()
-    if "€" in raw_price or "eur" in low:
-        return round(val * 1.08, 2)
-    if "£" in raw_price or "gbp" in low:
-        return round(val * 1.27, 2)
-    if "₹" in raw_price or "inr" in low:
-        return round(val / 84.0, 2)
-    return round(val, 2)
+    amt, cur, _ = parse_price_with_currency(raw_price)
+    return to_usd(amt, cur)
+
+
+def extract_page_with_qwen(part_number: str, url: str, page_text: str, timeout: Optional[float] = None) -> Optional[dict[str, Any]]:
+    """Run Qwen 3.5 4B using the strict extractor.py prompt (temp=0, num_ctx=8192, think=false)."""
+    prompt = (
+        f"{SYSTEM_PROMPT}\n\n"
+        f"Part number: {part_number}\nSource URL: {url}\n\n"
+        f"<page_text>\n{page_text[:12000]}\n</page_text>\n\n"
+        f"{SCHEMA_INSTRUCTIONS}"
+    )
+    return _ask_qwen_json(prompt, timeout=timeout)
 
 
 def _check_compat(base_specs: dict[str, Optional[str]], cand_text: str) -> tuple[bool, bool, str]:
@@ -261,7 +269,7 @@ def run_electromind_analysis(
             continue
         seen_offer_keys.add(key)
 
-        sup_text = f"{sup.supplier_name} {sup.condition} {sup.asking_price} {sup.stock}"
+        sup_text = f"{sup.supplier_name} {sup.condition} {sup.asking_price} {sup.stock} {result.details.product_name} {result.original_description}"
         compat, sim_diff, reason = _check_compat(specs, sup_text)
         base_usd = _parse_usd(sup.asking_price)
         ship_usd = _parse_shipping_usd(sup_text)

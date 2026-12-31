@@ -87,7 +87,7 @@ def test_research_falls_back_from_searxng_to_serper(monkeypatch):
 
     assert urls == ["https://example.com/serper-hit"]
     assert mock_serper.called
-    assert provider._last_search_status == "google_serper=200"
+    assert "serper_" in provider._last_search_status
 
 
 def test_providers_health_endpoint_hides_secrets(monkeypatch):

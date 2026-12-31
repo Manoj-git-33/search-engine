@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from rel_engine.hybrid_verify import exact_part_number_match
+from rel_engine.pricing import parse_price_with_currency
 from rel_engine.models import (
     AlternativePart,
     ConflictRecord,
@@ -92,6 +94,51 @@ def verify_claims(
                     evidence=claim.evidence,
                     status=VerificationStatus.REJECTED,
                     rejection_reason="Evidence snippet not found on source page (rejected).",
+                )
+            )
+            continue
+
+        # Stricter proof gate: require exact part number in page/snippet for part-specific claims
+        if claim.category in ("part_detail", "matching_number", "supplier") and not exact_part_number_match(part_number, page_text):
+            rejected.append(
+                VerifiedFinding(
+                    finding_id=fid,
+                    part_number=part_number,
+                    category=claim.category,
+                    field_name=claim.field_name,
+                    value=claim.value,
+                    evidence=claim.evidence,
+                    status=VerificationStatus.REJECTED,
+                    rejection_reason=f"Exact part number '{part_number}' not found on source page (suffix/variant mismatch).",
+                )
+            )
+            continue
+
+        # Require claimed value to actually appear inside the quoted snippet for scalar values
+        val_check_failed = False
+        snip_norm = _norm(snippet)
+        if claim.category == "matching_number" and isinstance(claim.value, str):
+            if _norm(claim.value) and _norm(claim.value) not in snip_norm:
+                val_check_failed = True
+        elif claim.category == "supplier" and isinstance(claim.value, dict):
+            raw_p = str(claim.value.get("asking_price") or "")
+            if raw_p and raw_p not in ("Price unavailable", "Not found"):
+                # Allow unit-price conversion if pack price is inside snippet
+                p_amt, _, p_raw = parse_price_with_currency(raw_p)
+                snip_amt, _, _ = parse_price_with_currency(snippet)
+                if p_raw and _norm(p_raw) not in snip_norm and (snip_amt is None or p_amt is None):
+                    val_check_failed = True
+        if val_check_failed:
+            rejected.append(
+                VerifiedFinding(
+                    finding_id=fid,
+                    part_number=part_number,
+                    category=claim.category,
+                    field_name=claim.field_name,
+                    value=claim.value,
+                    evidence=claim.evidence,
+                    status=VerificationStatus.REJECTED,
+                    rejection_reason="Claimed value not present inside quoted evidence snippet.",
                 )
             )
             continue
