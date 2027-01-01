@@ -463,13 +463,26 @@ def _lowest_resale_eur(result: PartResearchResult) -> Optional[float]:
     return min(candidates) if candidates else None
 
 
+def _clean_part_token(tok: str, own_pn: str) -> bool:
+    t = (tok or "").strip().upper()
+    if len(t) < 5 or len(t) > 22:
+        return False
+    if not re.search(r"\d", t):  # reject plain words like ZAHLUNGSM, BROWSER, PRODUCTS
+        return False
+    if re.fullmatch(r"\d{12,14}", t):  # reject EAN/UPC barcodes
+        return False
+    if t == (own_pn or "").strip().upper():
+        return False
+    return True
+
+
 def _split_alt_numbers(result: PartResearchResult) -> tuple[str, str]:
     """Separate Alternative HP/product numbers from relevant OEM manufacturing part numbers."""
     hp_alts: list[str] = []
     mfg_parts: list[str] = []
     for num in result.matching_numbers:
         nu = num.strip()
-        if not nu:
+        if not _clean_part_token(nu, result.part_number):
             continue
         if re.search(r"-(B21|001|S21|K21|L21|191|591|X21)$", nu, re.IGNORECASE):
             if nu not in hp_alts:
@@ -539,103 +552,117 @@ def export_excel(
     wb = xlsxwriter.Workbook(str(out), {"strings_to_urls": False})
 
     header_fmt = wb.add_format({
+        "font_name": "Calibri",
         "bold": True,
-        "bg_color": "#0B3C5D",
+        "bg_color": "#173E5F",
         "font_color": "#FFFFFF",
         "text_wrap": True,
         "valign": "vcenter",
         "align": "center",
         "border": 1,
-        "border_color": "#CBD5E1",
+        "border_color": "#BFBFBF",
         "font_size": 10,
     })
     sub_header_fmt = wb.add_format({
+        "font_name": "Calibri",
         "bold": True,
-        "bg_color": "#126087",
+        "bg_color": "#1E547D",
         "font_color": "#FFFFFF",
         "text_wrap": True,
         "valign": "vcenter",
         "align": "center",
         "border": 1,
-        "border_color": "#CBD5E1",
-        "font_size": 9,
+        "border_color": "#BFBFBF",
+        "font_size": 9.5,
     })
     cell_fmt = wb.add_format({
+        "font_name": "Calibri",
         "text_wrap": True,
         "valign": "vcenter",
+        "align": "left",
         "border": 1,
-        "border_color": "#CBD5E1",
+        "border_color": "#BFBFBF",
         "font_size": 9.5,
     })
     alt_cell_fmt = wb.add_format({
+        "font_name": "Calibri",
         "text_wrap": True,
         "valign": "vcenter",
+        "align": "left",
         "border": 1,
-        "border_color": "#CBD5E1",
-        "bg_color": "#F4F7FA",
+        "border_color": "#BFBFBF",
+        "bg_color": "#F5F8FB",
         "font_size": 9.5,
     })
     center_fmt = wb.add_format({
+        "font_name": "Calibri",
         "text_wrap": True,
         "valign": "vcenter",
         "align": "center",
         "border": 1,
-        "border_color": "#CBD5E1",
+        "border_color": "#BFBFBF",
         "font_size": 9.5,
     })
     alt_center_fmt = wb.add_format({
+        "font_name": "Calibri",
         "text_wrap": True,
         "valign": "vcenter",
         "align": "center",
         "border": 1,
-        "border_color": "#CBD5E1",
-        "bg_color": "#F4F7FA",
+        "border_color": "#BFBFBF",
+        "bg_color": "#F5F8FB",
         "font_size": 9.5,
     })
     num_fmt = wb.add_format({
-        "num_format": "#,##0.00",
+        "font_name": "Calibri",
+        "num_format": "€#,##0.00",
         "valign": "vcenter",
-        "align": "right",
+        "align": "center",
         "border": 1,
-        "border_color": "#CBD5E1",
+        "border_color": "#BFBFBF",
         "font_size": 9.5,
     })
     alt_num_fmt = wb.add_format({
-        "num_format": "#,##0.00",
+        "font_name": "Calibri",
+        "num_format": "€#,##0.00",
         "valign": "vcenter",
-        "align": "right",
+        "align": "center",
         "border": 1,
-        "border_color": "#CBD5E1",
-        "bg_color": "#F4F7FA",
+        "border_color": "#BFBFBF",
+        "bg_color": "#F5F8FB",
         "font_size": 9.5,
     })
     qty_fmt = wb.add_format({
+        "font_name": "Calibri",
         "num_format": "#,##0",
         "valign": "vcenter",
         "align": "center",
         "border": 1,
-        "border_color": "#CBD5E1",
+        "border_color": "#BFBFBF",
         "font_size": 9.5,
     })
     alt_qty_fmt = wb.add_format({
+        "font_name": "Calibri",
         "num_format": "#,##0",
         "valign": "vcenter",
         "align": "center",
         "border": 1,
-        "border_color": "#CBD5E1",
-        "bg_color": "#F4F7FA",
+        "border_color": "#BFBFBF",
+        "bg_color": "#F5F8FB",
         "font_size": 9.5,
     })
     yellow_fmt = wb.add_format({
+        "font_name": "Calibri",
         "bg_color": "#FFF2CC",
-        "num_format": "#,##0.00",
+        "num_format": "€#,##0.00",
         "valign": "vcenter",
-        "align": "right",
+        "align": "center",
         "border": 1,
         "border_color": "#D6B656",
         "font_size": 9.5,
     })
     yellow_int_fmt = wb.add_format({
+        "font_name": "Calibri",
         "bg_color": "#FFF2CC",
         "num_format": "#,##0",
         "valign": "vcenter",
@@ -686,10 +713,12 @@ def export_excel(
         "text_wrap": True,
     })
 
-    # ── Sheet 1: Parts Report (Exact 21-column two-row merged layout) ──
-    ws = wb.add_worksheet("Parts Report")
+    # ── Sheet 1: Parts (Exact 21-column two-row merged layout matching reference sheet) ──
+    ws = wb.add_worksheet("Parts")
     ws.freeze_panes(2, 3)
-    ws.set_row(0, 28)
+    ws.set_landscape()
+    ws.fit_to_pages(1, 0)
+    ws.set_row(0, 32)
     ws.set_row(1, 22)
 
     col_widths = [
@@ -764,10 +793,19 @@ def export_excel(
         else:
             buyers_cell = "Not public; see Potential Buyers tab"
 
-        ws.set_row(row, 28 if len(r.original_description or "") <= 45 else 38)
+        desc_text = r.original_description or r.details.product_name or "Not found"
+        max_lines = max(
+            1,
+            (len(r.part_number) // 13) + 1,
+            (len(desc_text) // 34) + 1,
+            (len(hp_alt) // 22) + 1,
+            (len(mfg_part) // 22) + 1,
+            (len(where_used) // 28) + 1,
+        )
+        ws.set_row(row, max(28, min(72, max_lines * 15 + 6)))
         ws.write_number(row, 0, i + 1, cf)
-        ws.write_string(row, 1, r.part_number, tf)
-        ws.write_string(row, 2, r.original_description or r.details.product_name or "Not found", tf)
+        ws.write_string(row, 1, r.part_number, cf)
+        ws.write_string(row, 2, desc_text, tf)
 
         if qty_val is not None:
             ws.write_number(row, 3, qty_val, qf)
@@ -785,9 +823,9 @@ def export_excel(
         else:
             ws.write_blank(row, 5, None, yellow_fmt)
 
-        ws.write_string(row, 6, hp_alt, tf)
-        ws.write_string(row, 7, mfg_part, tf)
-        ws.write_string(row, 8, mfg_name, tf)
+        ws.write_string(row, 6, hp_alt, cf)
+        ws.write_string(row, 7, mfg_part, cf)
+        ws.write_string(row, 8, mfg_name, cf)
         ws.write_string(row, 9, where_used, tf)
 
         if resale_eur is not None:
@@ -795,7 +833,7 @@ def export_excel(
         else:
             ws.write_string(row, 10, "Not found", cf)
 
-        ws.write_string(row, 11, buyers_cell, tf)
+        ws.write_string(row, 11, buyers_cell, cf)
 
         # Yellow editable regional sales cells (M..U)
         for col in range(12, 21):

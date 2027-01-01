@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import ssl
 import re
+import time
 import warnings
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -681,7 +682,10 @@ class LiveResearchProvider(ResearchProvider):
 
     name = "live"
 
-    def __init__(self, timeout: float = 10.0, max_pages: int = 15) -> None:
+    _searxng_down_until: float = 0.0
+    _firecrawl_down_until: float = 0.0
+
+    def __init__(self, timeout: float = 5.0, max_pages: int = 15) -> None:
         self.timeout = timeout
         self.max_pages = max_pages
         self._gemini_down = False
@@ -695,16 +699,13 @@ class LiveResearchProvider(ResearchProvider):
         open_spec = build_open_spec_query(desc)
         queries = [
             base_query,
-            f'"{pn}" price buy stock supplier',
+            f'"{pn}" price buy stock',
+            f'"{pn}" option part number OR datasheet OR refurbished',
         ]
-        queries.append(f'"{pn}" option part number')
-        queries.append(f'"{pn}" datasheet')
-        queries.append(f'"{pn}" price refurbished')
         if open_spec and len(open_spec) >= 6:
-            queries.append(f"{open_spec} price buy")
-            queries.append(f"{open_spec} alternative equivalent price")
+            queries.append(f"{open_spec} enterprise price buy")
         elif desc and len(desc) >= 6:
-            queries.append(f"{desc} equivalent OR alternative OR price")
+            queries.append(f"{desc} equivalent OR price")
         pages: dict[str, str] = {}
         claims: list[RawFactClaim] = []
         serper_snippets: dict[str, tuple[str, str]] = {}
@@ -728,15 +729,16 @@ class LiveResearchProvider(ResearchProvider):
                 for u in found_urls:
                     if u not in urls:
                         urls.append(u)
-        try:
-            pd_hits = parallel_discover(build_multi_queries(pn, desc), max_results=12)
-            for hit in pd_hits:
-                if hit.url and hit.url not in urls:
-                    urls.append(hit.url)
-                if hit.url and hit.url not in self._serper_cache:
-                    self._serper_cache[hit.url] = (hit.title, hit.snippet)
-        except Exception:
-            pass
+        if os.environ.get("BRAVE_API_KEY", "").strip():
+            try:
+                pd_hits = parallel_discover(build_multi_queries(pn, desc), max_results=12)
+                for hit in pd_hits:
+                    if hit.url and hit.url not in urls:
+                        urls.append(hit.url)
+                    if hit.url and hit.url not in self._serper_cache:
+                        self._serper_cache[hit.url] = (hit.title, hit.snippet)
+            except Exception:
+                pass
         serper_snippets = dict(self._serper_cache)
 
         # Sort URLs by authority tier first so OEM & authorized distributors are always checked first
@@ -755,6 +757,26 @@ class LiveResearchProvider(ResearchProvider):
         ordered_urls.extend(u for u in urls if u not in ordered_urls)
 
         fetch_notes: list[str] = []
+        fc_budget = [0]
+
+        def _try_firecrawl(target_url: str, fallback_title: str) -> tuple[str, str, str] | None:
+            if time.monotonic() < LiveResearchProvider._firecrawl_down_until:
+                return None
+            if fc_budget[0] >= 3:
+                return None
+            fc_client = FirecrawlClient(timeout=10.0, max_retries=1)
+            if not fc_client.configured:
+                return None
+            fc_budget[0] += 1
+            fr = fc_client.scrape(target_url, formats=("markdown",), max_chars=15000)
+            if not fr.success and ("ConnectError" in fr.error or "10061" in fr.error):
+                LiveResearchProvider._firecrawl_down_until = time.monotonic() + 60.0
+                return None
+            if fr.success and len(fr.markdown) >= 120:
+                self._fetched_at_map[target_url] = fr.fetched_at
+                ftitle = fr.title or fallback_title
+                return (target_url, ftitle, f"{ftitle}. {fr.markdown}")
+            return None
 
         def _fetch_one(target_url: str) -> tuple[str, str, str] | None:
             try:
@@ -762,13 +784,10 @@ class LiveResearchProvider(ResearchProvider):
                     resp = c.get(target_url)
                 ctype = resp.headers.get("content-type", "")
                 if resp.status_code != 200 or "text/html" not in ctype:
-                    fc_client = FirecrawlClient(timeout=12.0, max_retries=2)
-                    if resp.status_code in (403, 429, 503) and fc_client.configured:
-                        fr = fc_client.scrape(target_url, formats=("markdown",), max_chars=15000)
-                        if fr.success and len(fr.markdown) >= 120:
-                            self._fetched_at_map[target_url] = fr.fetched_at
-                            ftitle = fr.title or target_url
-                            return (target_url, ftitle, f"{ftitle}. {fr.markdown}")
+                    if resp.status_code in (403, 429, 503):
+                        fc_res = _try_firecrawl(target_url, target_url)
+                        if fc_res is not None:
+                            return fc_res
                     fetch_notes.append(f"{resp.status_code}")
                     return None
                 jsonld = extract_jsonld_product(resp.text)
@@ -780,13 +799,9 @@ class LiveResearchProvider(ResearchProvider):
                 meta_desc = (meta_desc_tag.get("content", "") or "").strip() if meta_desc_tag else ""
                 body_text = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))[:15000]
                 if len(body_text) < 120:
-                    fc_client = FirecrawlClient(timeout=12.0, max_retries=2)
-                    if fc_client.configured:
-                        fr = fc_client.scrape(target_url, formats=("markdown",), max_chars=15000)
-                        if fr.success and len(fr.markdown) >= 120:
-                            self._fetched_at_map[target_url] = fr.fetched_at
-                            ftitle = fr.title or title
-                            return (target_url, ftitle, f"{ftitle}. {fr.markdown}")
+                    fc_res = _try_firecrawl(target_url, title)
+                    if fc_res is not None:
+                        return fc_res
                     return None
                 self._fetched_at_map[target_url] = utc_now_iso()
                 return (target_url, title, f"{title}. {meta_desc}. {body_text}".strip())
@@ -808,7 +823,7 @@ class LiveResearchProvider(ResearchProvider):
         candidates = diverse_urls or ordered_urls[:8]
         fetched_docs: list[tuple[str, str, str]] = []
         if candidates:
-            with ThreadPoolExecutor(max_workers=min(6, len(candidates))) as pool:
+            with ThreadPoolExecutor(max_workers=min(12, len(candidates))) as pool:
                 futures = [pool.submit(_fetch_one, u) for u in candidates]
                 for fut in as_completed(futures):
                     item = fut.result()
@@ -1086,8 +1101,8 @@ class LiveResearchProvider(ResearchProvider):
         merged: list[str] = []
         statuses: list[str] = []
         searx_url = os.environ.get("SEARXNG_URL", "").strip()
-        if searx_url:
-            sx_client = SearXNGClient(base_url=searx_url, timeout=15.0, max_retries=2)
+        if searx_url and time.monotonic() >= LiveResearchProvider._searxng_down_until:
+            sx_client = SearXNGClient(base_url=searx_url, timeout=5.0, max_retries=1)
             sx_hits = sx_client.search(query, count=12)
             if sx_hits:
                 cache = getattr(self, "_serper_cache", None)
@@ -1100,19 +1115,29 @@ class LiveResearchProvider(ResearchProvider):
                     if isinstance(ts_map, dict) and h.url not in ts_map:
                         ts_map[h.url] = h.fetched_at
                 statuses.append(f"searxng={len(sx_hits)}")
+            else:
+                # Quick connectivity check so offline SearXNG is skipped cleanly for 60s
+                hc = sx_client.health_check(timeout=1.0)
+                if not hc.get("healthy"):
+                    LiveResearchProvider._searxng_down_until = time.monotonic() + 60.0
 
         serper_key = os.environ.get("SERPER_API_KEY")
         if serper_key:
-            target_gls = getattr(self, "_target_countries", ["us"])[:3]
-            for gl in target_gls:
-                gl_code = "gb" if gl == "uk" else gl
+            sel = getattr(self, "_target_countries", ["us"])
+            target_gls = ["us"]
+            for c in sel:
+                gl_c = "gb" if c == "uk" else c
+                if gl_c not in target_gls:
+                    target_gls.append(gl_c)
+                    break  # Cap at 2 countries per query for speed
+            for gl_code in target_gls:
                 s_urls = self._search_google_serper(query, serper_key, gl=gl_code)
                 if s_urls:
                     for u in s_urls:
                         if u not in merged:
                             merged.append(u)
                     statuses.append(f"serper_{gl_code}={len(s_urls)}")
-                if len(merged) >= 30:
+                if len(merged) >= 24:
                     break
 
         if merged:
@@ -1392,10 +1417,21 @@ class LiveResearchProvider(ResearchProvider):
             re.compile(r"(?:replaces|equivalent|alternative|cross[- ]?ref(?:erence)?|option\s+(?:part|no|number)|supersedes)[:\s#]+([A-Z0-9\-]{6,22})", re.IGNORECASE),
         ]
         seen_alts: set[str] = set()
+        def _is_valid_pn_token(tok: str) -> bool:
+            if len(tok) < 5 or len(tok) > 22:
+                return False
+            if not re.search(r"\d", tok):  # real part numbers contain digits (kills ZAHLUNGSM, BROWSER, PRODUCTS)
+                return False
+            if re.fullmatch(r"\d{12,14}", tok):  # skip EAN/UPC barcodes like 0735858421232
+                return False
+            if tok == part_number.strip().upper():
+                return False
+            return True
+
         for pat in alt_patterns:
             for m_alt in pat.finditer(main_text_for_alts):
-                alt_pn = m_alt.group(1).strip().upper()
-                if alt_pn == part_number.strip().upper() or alt_pn in seen_alts:
+                alt_pn = m_alt.group(1).strip().upper().strip("-.")
+                if not _is_valid_pn_token(alt_pn) or alt_pn in seen_alts:
                     continue
                 seen_alts.add(alt_pn)
                 a_s = max(0, m_alt.start() - 30)
