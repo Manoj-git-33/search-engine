@@ -1,7 +1,8 @@
 """Shared currency, amount, pack-size, and schema.org/Product JSON-LD parsing helpers.
 
 Single source of truth used by research.py, reports.py, and electromind_bridge.py.
-Handles US ($1,450.00), European (€4.560,30 / 4.560,30 €), and Indian (₹1,46,200.00) formats.
+Handles US ($1,450.00), European (€4.560,30 / 4.560,30 €), Indian (₹1,46,200.00 / Rs. 485),
+and regional dollars (A$, C$, HK$, S$) without matching ordinary text like '2RS' or 'RS 485'.
 """
 
 from __future__ import annotations
@@ -15,30 +16,56 @@ from bs4 import BeautifulSoup
 USD_TO_EUR_RATE = 0.86
 GBP_TO_EUR_RATE = 1.17
 INR_TO_EUR_RATE = 1.0 / 91.0
+AUD_TO_EUR_RATE = 0.56
+CAD_TO_EUR_RATE = 0.62
+HKD_TO_EUR_RATE = 0.11
+SGD_TO_EUR_RATE = 0.65
 
 EUR_TO_USD_RATE = 1.0 / USD_TO_EUR_RATE
-GBP_TO_USD_RATE = GBP_TO_EUR_RATE / USD_TO_EUR_RATE
-INR_TO_USD_RATE = INR_TO_EUR_RATE / USD_TO_EUR_RATE
+
+_TO_EUR_MAP = {
+    "EUR": 1.0,
+    "USD": USD_TO_EUR_RATE,
+    "GBP": GBP_TO_EUR_RATE,
+    "INR": INR_TO_EUR_RATE,
+    "AUD": AUD_TO_EUR_RATE,
+    "CAD": CAD_TO_EUR_RATE,
+    "HKD": HKD_TO_EUR_RATE,
+    "SGD": SGD_TO_EUR_RATE,
+}
 
 _CURRENCY_PREFIX_MAP = {
     "$": "USD",
     "US$": "USD",
     "USD": "USD",
+    "A$": "AUD",
+    "AU$": "AUD",
+    "AUD": "AUD",
+    "C$": "CAD",
+    "CA$": "CAD",
+    "CAD": "CAD",
+    "HK$": "HKD",
+    "HKD": "HKD",
+    "S$": "SGD",
+    "SG$": "SGD",
+    "SGD": "SGD",
     "€": "EUR",
     "EUR": "EUR",
     "£": "GBP",
     "GBP": "GBP",
     "₹": "INR",
-    "RS": "INR",
     "RS.": "INR",
     "INR": "INR",
 }
 
 _NUM_PAT = r"\d{1,3}(?:[.,]\d{2,3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?"
-_CUR_PAT = r"(?:US\$|USD|EUR|GBP|INR|Rs\.?|[$€£₹])"
+# Require strict word boundaries on alphabetic codes and exclude bare "RS" (avoids '2RS', 'RS 485', 'Drivers 5')
+_SYM_CUR = r"(?:US\$|AU\$|CA\$|HK\$|SG\$|A\$|C\$|S\$|[$€£₹])"
+_CODE_CUR = r"(?:USD|EUR|GBP|INR|AUD|CAD|HKD|SGD|Rs\.)"
 
 PRICE_PATTERN = re.compile(
-    rf"(?:(?P<pre_cur>{_CUR_PAT})\s*(?P<pre_num>{_NUM_PAT})|(?P<post_num>{_NUM_PAT})\s*(?P<post_cur>{_CUR_PAT}))",
+    rf"(?:(?P<pre_cur>(?<![A-Za-z0-9]){_CODE_CUR}\b|{_SYM_CUR})\s*(?P<pre_num>{_NUM_PAT})(?![A-Za-z0-9])"
+    rf"|(?<![A-Za-z0-9])(?P<post_num>{_NUM_PAT})\s*(?P<post_cur>{_CODE_CUR}\b|{_SYM_CUR})(?![A-Za-z0-9]))",
     re.IGNORECASE,
 )
 
@@ -74,11 +101,11 @@ def parse_amount(raw: object) -> Optional[float]:
 def _norm_currency(sym: Optional[str]) -> Optional[str]:
     if not sym:
         return None
-    return _CURRENCY_PREFIX_MAP.get(sym.strip().upper().replace(" ", ""), "USD")
+    return _CURRENCY_PREFIX_MAP.get(sym.strip().upper().replace(" ", ""))
 
 
 def parse_price_with_currency(text: object) -> tuple[Optional[float], Optional[str], Optional[str]]:
-    """Find first price in text; return (amount, iso_currency, raw_match)."""
+    """Find first valid price in text; return (amount, iso_currency, raw_match)."""
     if text is None:
         return None, None, None
     m = PRICE_PATTERN.search(str(text))
@@ -88,6 +115,8 @@ def parse_price_with_currency(text: object) -> tuple[Optional[float], Optional[s
     num_str = m.group("pre_num") or m.group("post_num")
     amt = parse_amount(num_str)
     cur = _norm_currency(cur_sym)
+    if amt is None or not cur:
+        return None, None, None
     return amt, cur, m.group(0).strip()
 
 
@@ -123,7 +152,16 @@ def detect_pack_size(context: str) -> int:
 
 
 def format_currency_amount(amount: float, currency: str) -> str:
-    symbols = {"USD": "$", "EUR": "€", "GBP": "£", "INR": "₹"}
+    symbols = {
+        "USD": "$",
+        "EUR": "€",
+        "GBP": "£",
+        "INR": "₹",
+        "AUD": "A$",
+        "CAD": "C$",
+        "HKD": "HK$",
+        "SGD": "S$",
+    }
     sym = symbols.get(currency.upper(), f"{currency.upper()} ")
     return f"{sym}{amount:,.2f}"
 
@@ -131,29 +169,17 @@ def format_currency_amount(amount: float, currency: str) -> str:
 def to_eur(amount: Optional[float], currency: Optional[str]) -> Optional[float]:
     if amount is None or amount <= 0:
         return None
-    cur = (currency or "USD").upper()
-    if cur == "EUR":
-        return round(amount, 2)
-    if cur == "GBP":
-        return round(amount * GBP_TO_EUR_RATE, 2)
-    if cur == "INR":
-        return round(amount * INR_TO_EUR_RATE, 2)
-    return round(amount * USD_TO_EUR_RATE, 2)
+    rate = _TO_EUR_MAP.get((currency or "USD").upper())
+    if rate is None:
+        return None
+    return round(amount * rate, 2)
 
 
 def to_usd(amount: Optional[float], currency: Optional[str]) -> Optional[float]:
-    if amount is None or amount <= 0:
+    eur = to_eur(amount, currency)
+    if eur is None:
         return None
-    cur = (currency or "USD").upper()
-    if cur == "USD":
-        return round(amount, 2)
-    if cur == "EUR":
-        return round(amount * EUR_TO_USD_RATE, 2)
-    if cur == "GBP":
-        return round(amount * GBP_TO_USD_RATE, 2)
-    if cur == "INR":
-        return round(amount * INR_TO_USD_RATE, 2)
-    return round(amount, 2)
+    return round(eur * EUR_TO_USD_RATE, 2)
 
 
 def _iter_jsonld_objects(data: Any):

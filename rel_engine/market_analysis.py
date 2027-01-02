@@ -65,7 +65,7 @@ def analyze_part_market(
 
     resp = httpx.post(
         f"{GEMINI_API_BASE}/{model}:generateContent",
-        params={"key": key},
+        headers={"x-goog-api-key": key},
         json=payload,
         timeout=40.0,
     )

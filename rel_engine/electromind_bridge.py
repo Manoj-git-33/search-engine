@@ -182,11 +182,18 @@ def _normalize_mfg(raw: Optional[str]) -> Optional[str]:
     return raw.strip()
 
 
-def _parse_usd(raw_price: Optional[str]) -> Optional[float]:
+def _parse_usd(raw_price: Optional[str], default_currency: str = "USD") -> Optional[float]:
     if not raw_price or raw_price == "Not found":
         return None
     amt, cur, _ = parse_price_with_currency(raw_price)
-    return to_usd(amt, cur)
+    if amt is not None:
+        return to_usd(amt, cur)
+    # L10: Accept plain numbers (e.g. '50', '80') using default_currency
+    from rel_engine.pricing import parse_amount
+    plain = parse_amount(raw_price)
+    if plain is not None and plain > 0:
+        return to_usd(plain, default_currency)
+    return None
 
 
 def extract_page_with_qwen(part_number: str, url: str, page_text: str, timeout: Optional[float] = None) -> Optional[dict[str, Any]]:
@@ -269,7 +276,12 @@ def run_electromind_analysis(
             continue
         seen_offer_keys.add(key)
 
-        sup_text = f"{sup.supplier_name} {sup.condition} {sup.asking_price} {sup.stock} {result.details.product_name} {result.original_description}"
+        # M7: Check compatibility against the LISTING's own text/snippet — never our own description!
+        matching_snip = next(
+            (f.evidence.snippet for f in result.findings if f.category == "supplier" and f.evidence.source_url == sup.source_url),
+            "",
+        )
+        sup_text = f"{sup.supplier_name} {sup.condition} {sup.asking_price} {sup.stock} {matching_snip}".strip()
         compat, sim_diff, reason = _check_compat(specs, sup_text)
         base_usd = _parse_usd(sup.asking_price)
         ship_usd = _parse_shipping_usd(sup_text)

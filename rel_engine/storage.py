@@ -96,10 +96,11 @@ class Storage:
             )
 
     def _seed_default_users(self) -> None:
+        import os
         defaults = [
-            ("admin", "admin123", UserRole.ADMIN.value),
-            ("analyst", "analyst123", UserRole.ANALYST.value),
-            ("viewer", "viewer123", UserRole.VIEWER.value),
+            ("admin", os.getenv("REL_ADMIN_PASSWORD") or "admin123", UserRole.ADMIN.value),
+            ("analyst", os.getenv("REL_ANALYST_PASSWORD") or "analyst123", UserRole.ANALYST.value),
+            ("viewer", os.getenv("REL_VIEWER_PASSWORD") or "viewer123", UserRole.VIEWER.value),
         ]
         with self._connect() as conn:
             for username, pw, role in defaults:
@@ -173,6 +174,24 @@ class Storage:
             run_id = int(cur.lastrowid)
         self.log_action(created_by, "run_started", f"run:{run_id}", ingest.source_file)
         return run_id
+
+    def merge_sensitive(self, part_number: str, record: SensitiveRecord) -> None:
+        """S6: Update only non-empty incoming commercial fields so analyst uploads never wipe admin Cost/Sales."""
+        existing = self.get_sensitive(part_number)
+        if existing is None:
+            self.save_sensitive(part_number, record)
+            return
+        merged_extra = dict(existing.extra or {})
+        for k, v in (record.extra or {}).items():
+            if v not in (None, ""):
+                merged_extra[k] = v
+        merged = SensitiveRecord(
+            cost=record.cost if record.cost not in (None, "") else existing.cost,
+            sales=record.sales if record.sales not in (None, "") else existing.sales,
+            bidder=record.bidder if record.bidder not in (None, "") else existing.bidder,
+            extra=merged_extra,
+        )
+        self.save_sensitive(part_number, merged)
 
     def save_sensitive(self, part_number: str, sensitive: SensitiveRecord) -> None:
         with self._connect() as conn:
@@ -260,8 +279,28 @@ class Storage:
                 break
 
         if updated:
-            result.updated_at = now
-            self.save_part_result(result)
+            # M8: Rebuild derived fields excluding human-rejected findings, preserving original research date
+            orig_updated_at = result.updated_at
+            from rel_engine.verifier import build_part_result
+            active_findings = [f for f in result.findings if f.status != VerificationStatus.HUMAN_REJECTED]
+            rejected_findings = [f for f in result.findings if f.status == VerificationStatus.HUMAN_REJECTED]
+            rebuilt = build_part_result(
+                result.part_number,
+                result.original_description,
+                active_findings,
+                rejected_findings,
+                result.conflicts,
+            )
+            rebuilt.buyers = [
+                b for b in result.buyers
+                if not any(
+                    f.category == "buyer" and f.evidence.source_url == b.source_url and str(f.value.get("company_name", "") if isinstance(f.value, dict) else f.value).lower() == b.company_name.lower()
+                    for f in rejected_findings
+                )
+            ]
+            rebuilt.findings = result.findings
+            rebuilt.updated_at = orig_updated_at
+            self.save_part_result(rebuilt)
             self.log_action(
                 reviewer,
                 "approve_finding" if approve else "reject_finding",

@@ -36,6 +36,8 @@ SENSITIVE_COLUMN_KEYWORDS = (
 PART_NUMBER_ALIASES = (
     "part_number",
     "part number",
+    "part numbers",
+    "parts",
     "part_no",
     "part no",
     "part#",
@@ -58,8 +60,8 @@ DESCRIPTION_ALIASES = (
 
 
 def normalize_part_number(pn: str) -> str:
-    """Normalize part number (strip spaces, dashes, slashes, uppercase) for deduplication/lookup."""
-    return re.sub(r"[\s\-_/]+", "", (pn or "").strip().upper())
+    """Normalize part number (uppercase, collapse whitespace) preserving hyphens/slashes so AB-12 != AB12 != A/B-12."""
+    return re.sub(r"\s+", " ", (pn or "").strip().upper())
 
 
 def _normalize_header(name: str) -> str:
@@ -164,7 +166,7 @@ def ingest_file(file_path: str | Path) -> IngestResult:
         raise ValueError(f"Input file '{path}' is empty.")
 
     # Auto-detect header row within the first 10 rows (in case of title/blank rows at top)
-    header_idx = 0
+    header_idx = None
     all_header_hints = PART_NUMBER_ALIASES + DESCRIPTION_ALIASES + ("qty", "quantity", "cost", "price")
     for r_i, row in enumerate(raw_rows[:10]):
         norms = [_normalize_header(c) for c in row]
@@ -172,16 +174,27 @@ def ingest_file(file_path: str | Path) -> IngestResult:
             header_idx = r_i
             break
 
+    if header_idx is None:
+        raise ValueError(
+            "No recognized header row found in the first 10 rows. "
+            "Include a part number column (e.g. 'Part no', 'Part Number', 'SKU', 'MPN')."
+        )
+
     headers = raw_rows[header_idx]
     norm_headers = [_normalize_header(h) for h in headers]
 
     pn_idx = next((i for i, h in enumerate(norm_headers) if h in PART_NUMBER_ALIASES), None)
     if pn_idx is None:
-        pn_idx = 0  # Fallback to first column if header is non-standard
+        raise ValueError(
+            "No recognized part number column header found. "
+            f"Detected headers: {', '.join(h for h in headers if h.strip())}"
+        )
 
-    desc_idx = next((i for i, h in enumerate(norm_headers) if h in DESCRIPTION_ALIASES), None)
-    if desc_idx is None and len(headers) > 1 and pn_idx != 1:
-        desc_idx = 1
+    # S4: Only accept recognized description headers — never treat a price/cost/sales/bidder column as description
+    desc_idx = next(
+        (i for i, h in enumerate(norm_headers) if h in DESCRIPTION_ALIASES and not _is_sensitive_column(headers[i])),
+        None,
+    )
 
     qty_idx = next((i for i, h in enumerate(norm_headers) if h in ("qty", "quantity", "count")), None)
 

@@ -32,15 +32,13 @@ console = Console()
 
 
 def _resolve_role(storage: Storage, username: str, password: Optional[str]) -> UserRole:
-    if password is not None:
-        role = storage.authenticate(username, password)
-        if role is None:
-            console.print(f"[red]Authentication failed for user '{username}'.[/red]")
-            raise typer.Exit(code=1)
-        return role
-    role = storage.get_user_role(username)
+    import os
+    pw = password if password is not None else os.getenv("REL_PASSWORD")
+    if not pw:
+        pw = typer.prompt(f"Password for '{username}'", hide_input=True)
+    role = storage.authenticate(username, pw)
     if role is None:
-        console.print(f"[red]Unknown user '{username}'.[/red]")
+        console.print(f"[red]Authentication failed for user '{username}'.[/red]")
         raise typer.Exit(code=1)
     return role
 
@@ -108,12 +106,15 @@ def run_pipeline(
     with Progress() as progress:
         task = progress.add_task("Researching parts...", total=len(ingest.valid_parts))
         for part in ingest.valid_parts:
-            storage.save_sensitive(part.part_number, part.sensitive)
+            from rel_engine.storage import is_result_fresh
+            storage.merge_sensitive(part.part_number, part.sensitive)
             cached = None if refresh else storage.get_part_result(part.part_number)
-            if cached is not None:
-                results.append(cached)
-                progress.advance(task)
-                continue
+            if cached is not None and is_result_fresh(cached, max_age_days=7):
+                is_demo_cached = any("example.com" in (u or "") for u in cached.details.source_urls)
+                if not (provider.lower() == "live" and is_demo_cached):
+                    results.append(cached)
+                    progress.advance(task)
+                    continue
             raw_claims, pages = res_provider.research_part(part, country_list)
             verified, rejected, conflicts = verify_claims(
                 part.part_number, part.description, raw_claims, pages

@@ -185,7 +185,7 @@ def test_reseller_suffixes_and_cross_category_rejected():
     r = PartResearchResult(
         part_number="P20798-001",
         original_description="SPS-DRV SSD 1.92TB NVMe U.3 SFF RI SC",
-        matching_numbers=["P20798-001-02", "P20798-001-FS", "782995-001", "P20131-B21"],
+        matching_numbers=["P20798-001-02", "P20798-001-FS", "PRODUCTS", "BROWSER", "0735858421232", "P20131-B21"],
     )
     hp_alt, mfg = _split_alt_numbers(r)
     assert hp_alt == "P20131-B21"
@@ -271,5 +271,7 @@ def test_excel_includes_linked_resale_price_listings_and_conflicts(tmp_path: Pat
     ws_pl = wb["Price Listings"]
     assert ws_pl.max_row == 3
     ws_pb = wb["Potential Buyers"]
-    exit_phones = [ws_pb.cell(row, 4).value for row in range(2, ws_pb.max_row + 1) if ws_pb.cell(row, 2).value == "exIT Technologies"]
-    assert exit_phones and "unconfirmed" in exit_phones[0].lower()
+    # L3: Zero hardcoded product-specific buyback lists should be injected into Potential Buyers
+    all_pb_names = [ws_pb.cell(row, 2).value for row in range(2, ws_pb.max_row + 1)]
+    assert "exIT Technologies" not in all_pb_names
+    assert "ServerPartDeals" not in all_pb_names

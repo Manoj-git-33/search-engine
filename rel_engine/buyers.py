@@ -46,7 +46,8 @@ def score_and_classify_buyers(
         signal = str(f.value.get("signal") or "related_industry")
         linked = [str(x) for x in (f.value.get("machines_linked") or []) if x]
 
-        if country_filter and country.upper() not in country_filter:
+        # L1: Keep buyers whose country is unknown ('Not found') unless explicitly excluded
+        if country_filter and "ALL" not in country_filter and country.upper() not in ("NOT FOUND", "") and country.upper() not in country_filter:
             continue
 
         reasons: list[str] = []
@@ -60,7 +61,7 @@ def score_and_classify_buyers(
                 score += 25
                 reasons.append(f"Operates/services linked machines: {', '.join(linked or machines[:2])} (+25)")
             score += 15
-            reasons.append("Recent verified tender/purchase activity (+15)")
+            reasons.append("Verified purchase/tender text (verify date on source) (+15)")
         elif signal == "machine_service":
             buyer_type = BuyerType.PROBABLE
             score += 25
@@ -68,7 +69,7 @@ def score_and_classify_buyers(
                 f"Sells, repairs, or runs machines using this part: {', '.join(linked or machines[:2]) or 'compatible equipment'} (+25)"
             )
             score += 15
-            reasons.append("Recent public listing/service activity (+15)")
+            reasons.append("Public listing/service text (verify date on source) (+15)")
         else:
             buyer_type = BuyerType.POTENTIAL
             score += 15

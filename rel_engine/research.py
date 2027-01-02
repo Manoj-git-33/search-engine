@@ -71,11 +71,27 @@ DISTRIBUTOR_DOMAINS = (
 MARKETPLACE_DOMAINS = ("ebay.com", "amazon.com", "newegg.com", "scribd.com", "youtube.com")
 
 
+_MULTIPART_SUFFIXES = (
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au",
+    "co.in", "net.in", "org.in", "co.jp", "ne.jp", "co.nz", "com.br", "co.za", "com.sg",
+)
+
+
+def _registrable_domain(url: str) -> str:
+    """Extract registrable domain properly for .co.uk, .com.au, .co.in, etc. (M9)."""
+    netloc = urlparse(url).netloc.lower().split(":")[0]
+    if netloc.startswith("www."):
+        netloc = netloc[4:]
+    parts = netloc.split(".")
+    if len(parts) >= 3 and ".".join(parts[-2:]) in _MULTIPART_SUFFIXES:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:]) if len(parts) >= 2 else netloc
+
+
 def classify_source_authority(url: str) -> tuple[SourceAuthority, str]:
     """Classify a URL into an authority tier and normalized domain."""
     netloc = urlparse(url).netloc.lower().replace("www.", "")
-    parts = netloc.split(".")
-    root_domain = ".".join(parts[-2:]) if len(parts) >= 2 else netloc
+    root_domain = _registrable_domain(url)
     if any(netloc == d or netloc.endswith("." + d) for d in OEM_DOMAINS):
         return SourceAuthority.OFFICIAL_OEM, root_domain
     if any(netloc == d or netloc.endswith("." + d) for d in DISTRIBUTOR_DOMAINS):
@@ -652,25 +668,8 @@ class DemoResearchProvider(ResearchProvider):
     def _fixture_generic(
         self, part: PartInput, countries: set[str]
     ) -> tuple[list[RawFactClaim], dict[str, str]]:
-        url = f"https://catalog.example.com/part/{quote_plus(part.part_number)}"
-        desc = part.description or "Industrial component"
-        pages = {
-            url: f"Part {part.part_number}: {desc}. Public catalog reference listing."
-        }
-        claims = [
-            RawFactClaim(
-                category="part_detail",
-                field_name="product_name",
-                value=f"{part.part_number} ({desc})",
-                evidence=SourceEvidence(
-                    source_url=url,
-                    source_title="Public Catalog Reference",
-                    snippet=f"Part {part.part_number}: {desc}.",
-                    domain_type="public",
-                ),
-            )
-        ]
-        return claims, pages
+        # M1: Never invent a fake verified catalog.example.com listing for unknown parts
+        return [], {}
 
 
 class LiveResearchProvider(ResearchProvider):
@@ -1281,20 +1280,32 @@ class LiveResearchProvider(ResearchProvider):
 
         pn_match = self._find_part_match(part_number, text)
         if not pn_match:
-            # Open whole-internet alternative matching: capture cross-brand equivalent products with prices
+            # M10: Require matching capacity AND interface (when present in description) for cross-brand equivalents
             spec_toks = self._extract_spec_tokens(description)
             hay = f"{title} {text}".lower()
+            exp_cap_m = re.search(r"\b(\d+(?:\.\d+)?\s*(?:tb|gb|mb))\b", (description or "").lower())
+            exp_iface_m = re.search(r"\b(nvme|sas|sata)\b", (description or "").lower())
+            cap_ok = True
+            if exp_cap_m:
+                exp_c = re.sub(r"\s+", "", exp_cap_m.group(1))
+                found_caps = {re.sub(r"\s+", "", c) for c in re.findall(r"\b(\d+(?:\.\d+)?\s*(?:tb|gb|mb))\b", hay)}
+                cap_ok = (exp_c in found_caps)
+            iface_ok = True
+            if exp_iface_m:
+                iface_ok = bool(re.search(rf"\b{exp_iface_m.group(1)}\b", hay))
             matched_specs = [t for t in spec_toks if t in hay]
-            if len(spec_toks) >= 2 and len(matched_specs) >= 2:
+            if cap_ok and iface_ok and len(spec_toks) >= 2 and len(matched_specs) >= 2:
                 alt_prices = find_all_prices(text)
                 if alt_prices:
                     ps, pe, num_v, cur_c, raw_p = alt_prices[0]
                     if num_v > 0:
-                        alt_mfg = "Unknown"
-                        for kw, (oname, _, _) in known_oems_all.items():
-                            if re.search(rf"\b{re.escape(kw)}\b", f"{title} {text[:250]}", re.IGNORECASE):
-                                alt_mfg = oname
-                                break
+                        alt_jld = getattr(self, "_jsonld_cache", {}).get(url) or {}
+                        alt_mfg = str(alt_jld.get("brand") or "").strip() or "Unknown"
+                        if alt_mfg == "Unknown":
+                            for kw, (oname, _, _) in known_oems_all.items():
+                                if re.search(rf"\b{re.escape(kw)}\b", f"{title} {text[:250]}", re.IGNORECASE):
+                                    alt_mfg = oname
+                                    break
                         alt_title = title.split("|")[0].split(" - ")[0].strip()[:80]
                         p_s = max(0, ps - 35)
                         p_e = min(len(text), pe + 75)
@@ -1395,7 +1406,7 @@ class LiveResearchProvider(ResearchProvider):
                 )
             )
 
-        # Detect lifecycle / production status
+        # M10: Detect lifecycle / production status with negation awareness ('never discontinued', 'not obsolete')
         prod_match = re.search(
             r"\b(in production|active product|discontinued|end of life|obsolete|phase[- ]?out)\b",
             text,
@@ -1404,10 +1415,13 @@ class LiveResearchProvider(ResearchProvider):
         if prod_match:
             p_s = max(0, prod_match.start() - 30)
             p_e = min(len(text), prod_match.end() + 40)
+            prefix_low = text[max(0, prod_match.start() - 18) : prod_match.start()].lower()
+            is_negated = bool(re.search(r"\b(not|never|no longer|n't)\s+$", prefix_low))
             status_word = prod_match.group(1)
-            val = "No (Discontinued / End of Life)" if any(
-                w in status_word.lower() for w in ("discontinued", "end", "obsolete", "phase")
-            ) else "Yes (Active)"
+            is_eol = any(w in status_word.lower() for w in ("discontinued", "end", "obsolete", "phase"))
+            if is_negated:
+                is_eol = not is_eol
+            val = "No (Discontinued / End of Life)" if is_eol else "Yes (Active)"
             claims.append(
                 RawFactClaim(
                     category="part_detail",
@@ -1541,47 +1555,58 @@ class LiveResearchProvider(ResearchProvider):
                     )
                 )
 
-        # Detect known OEM manufacturers ONLY near the title or part number (avoid footer brand lists)
-        known_oems = {
-            "Hewlett Packard Enterprise": ("Hewlett Packard Enterprise (HPE)", "US", "https://www.hpe.com"),
-            "HPE": ("Hewlett Packard Enterprise (HPE)", "US", "https://www.hpe.com"),
-            "Siemens": ("Siemens AG", "Germany", "https://www.siemens.com"),
-            "SKF": ("SKF Group", "Sweden", "https://www.skf.com"),
-            "Dell": ("Dell Technologies", "US", "https://www.dell.com"),
-            "Lenovo": ("Lenovo", "China/US", "https://www.lenovo.com"),
-            "Cisco": ("Cisco Systems", "US", "https://www.cisco.com"),
-            "Supermicro": ("Supermicro", "US", "https://www.supermicro.com"),
-            "Samsung": ("Samsung Electronics", "South Korea", "https://www.samsung.com"),
-            "Micron": ("Micron Technology", "US", "https://www.micron.com"),
-            "Seagate": ("Seagate Technology", "US", "https://www.seagate.com"),
-            "ABB": ("ABB Ltd", "Switzerland", "https://new.abb.com"),
-            "Schneider": ("Schneider Electric", "France", "https://www.se.com"),
-            "Allen-Bradley": ("Rockwell Automation", "US", "https://www.rockwellautomation.com"),
-            "Omron": ("Omron Corporation", "Japan", "https://www.omron.com"),
-            "Festo": ("Festo SE", "Germany", "https://www.festo.com"),
-            "Bosch": ("Robert Bosch GmbH", "Germany", "https://www.bosch.com"),
-            "Honeywell": ("Honeywell", "US", "https://www.honeywell.com"),
-        }
+        # Load schema.org/Product JSON-LD first so ANY brand/price works dynamically (zero hardcoding required)
+        jld = getattr(self, "_jsonld_cache", {}).get(url) or {}
+        jld_matches_pn = bool(
+            jld
+            and (
+                exact_part_number_match(part_number, str(jld.get("mpn", "")))
+                or exact_part_number_match(part_number, str(jld.get("sku", "")))
+                or exact_part_number_match(part_number, str(jld.get("name", "")))
+            )
+        )
         oem_window_start = max(0, pn_idx - 120)
         oem_window_end = min(len(text), pn_idx + 120)
         oem_scope = f"{title} {text[oem_window_start:oem_window_end]}"
-        for kw, (oem_name, oem_country, oem_site) in known_oems_all.items():
-            m_oem = re.search(rf"\b{re.escape(kw)}\b", oem_scope, re.IGNORECASE)
-            if m_oem:
-                # Find the exact snippet inside `text` so verification passes
-                m_in_text = re.search(rf"\b{re.escape(kw)}\b", text, re.IGNORECASE)
-                if m_in_text:
-                    o_start = max(0, m_in_text.start() - 40)
-                    o_end = min(len(text), m_in_text.end() + 80)
-                    claims.append(
-                        RawFactClaim(
-                            category="manufacturer",
-                            field_name="manufacturer",
-                            value={"name": oem_name, "country": oem_country, "website": oem_site},
-                            evidence=_ev("manufacturer", text[o_start:o_end].strip()),
-                        )
+        oem_emitted = False
+        jld_brand = str(jld.get("brand") or "").strip() if jld_matches_pn else ""
+        if jld_brand and len(jld_brand) >= 2:
+            m_jb = re.search(rf"\b{re.escape(jld_brand)}\b", text, re.IGNORECASE)
+            if m_jb:
+                o_start = max(0, m_jb.start() - 40)
+                o_end = min(len(text), m_jb.end() + 80)
+                matched_site = "Not found"
+                matched_country = "Not found"
+                for kw, (_, o_country, o_site) in known_oems_all.items():
+                    if kw.lower() in jld_brand.lower() or jld_brand.lower() in kw.lower():
+                        matched_country, matched_site = o_country, o_site
+                        break
+                claims.append(
+                    RawFactClaim(
+                        category="manufacturer",
+                        field_name="manufacturer",
+                        value={"name": jld_brand, "country": matched_country, "website": matched_site},
+                        evidence=_ev("manufacturer", text[o_start:o_end].strip()),
                     )
-                    break
+                )
+                oem_emitted = True
+        if not oem_emitted:
+            for kw, (oem_name, oem_country, oem_site) in known_oems_all.items():
+                m_oem = re.search(rf"\b{re.escape(kw)}\b", oem_scope, re.IGNORECASE)
+                if m_oem:
+                    m_in_text = re.search(rf"\b{re.escape(kw)}\b", text, re.IGNORECASE)
+                    if m_in_text:
+                        o_start = max(0, m_in_text.start() - 40)
+                        o_end = min(len(text), m_in_text.end() + 80)
+                        claims.append(
+                            RawFactClaim(
+                                category="manufacturer",
+                                field_name="manufacturer",
+                                value={"name": oem_name, "country": oem_country, "website": oem_site},
+                                evidence=_ev("manufacturer", text[o_start:o_end].strip()),
+                            )
+                        )
+                        break
 
         # Detect compatible / 3rd-party replacement manufacturers (separate from OEM & resellers)
         compat_makers = (
@@ -1617,15 +1642,6 @@ class LiveResearchProvider(ResearchProvider):
         supplier_label = domain.split(".")[0].capitalize() if domain else clean_title[:45]
         if domain:
             supplier_label = f"{supplier_label} ({domain})"
-        jld = getattr(self, "_jsonld_cache", {}).get(url) or {}
-        jld_matches_pn = bool(
-            jld
-            and (
-                exact_part_number_match(part_number, str(jld.get("mpn", "")))
-                or exact_part_number_match(part_number, str(jld.get("sku", "")))
-                or exact_part_number_match(part_number, str(jld.get("name", "")))
-            )
-        )
         stock_match = re.search(r"(?<![\-\w])(\d{1,5}\s+(?:in stock|available|units)|in[- ]stock)", text, re.IGNORECASE)
         sold_match = re.search(r"(\d+\+?\s+sold|\d+\s+units\s+(?:sold|procured))", text, re.IGNORECASE)
         cond_val = sold_match.group(1) if sold_match else (jld.get("condition") or "Not found") if jld_matches_pn else "Not found"
@@ -1634,6 +1650,12 @@ class LiveResearchProvider(ResearchProvider):
         if jld_matches_pn and jld.get("price") and jld.get("currency"):
             amt = float(jld["price"])
             cur = str(jld["currency"]).upper()
+            # Anchor JSON-LD price evidence to the matching visible price in page text so M6 verifies honestly
+            jld_snip = snippet
+            for ps, pe, p_amt, _, _ in find_all_prices(text):
+                if abs(p_amt - amt) < 0.02:
+                    jld_snip = text[max(0, ps - 45) : min(len(text), pe + 85)].strip()
+                    break
             pack_n = detect_pack_size(f"{jld.get('name', '')} {title} {text[max(0, pn_idx-60):pn_idx+180]}")
             unit_amt = round(amt / pack_n, 2) if pack_n > 1 else amt
             asking = format_currency_amount(unit_amt, cur)
@@ -1650,7 +1672,7 @@ class LiveResearchProvider(ResearchProvider):
                         "condition": cond_val,
                         "stock": stock_val,
                     },
-                    evidence=_ev("supplier", snippet),
+                    evidence=_ev("supplier", jld_snip),
                 )
             )
         else:
@@ -1665,11 +1687,14 @@ class LiveResearchProvider(ResearchProvider):
                 local_pn_pos = pn_idx - win_start
                 def _price_score(item: tuple[int, int, float, str, str]) -> tuple[int, int]:
                     ps, pe, amt_cand, _, _ = item
+                    before = text[max(0, win_start + ps - 18) : win_start + ps].lower()
                     ctx = text[max(0, win_start + ps - 30) : min(len(text), win_start + pe + 30)].lower()
                     is_noise = 1 if any(w in ctx for w in ("shipping", "delivery", "freight", "cable", "screw", "bracket")) and "cable" not in description.lower() else 0
-                    # Down-rank tiny placeholder/fee prices (<10) for enterprise SSD/HDD/RAM/server parts
+                    # M3: Prefer current/sale price ('Now', 'Sale', 'Our price') over old/strikethrough ('Was', 'MSRP', 'List')
+                    is_old_price = 1 if re.search(r"\b(was|msrp|list|reg\.?|rrp|compare at)\b", before) else 0
+                    is_current = -1 if re.search(r"\b(now|sale|our price|special)\b", before) else 0
                     is_tiny_fee = 1 if (amt_cand < 10.0 and any(k in description.lower() for k in ("ssd", "hdd", "nvme", "dimm", "server", "cpu", "switch"))) else 0
-                    return (is_noise + is_tiny_fee, abs(ps - local_pn_pos))
+                    return (is_noise + is_old_price + is_tiny_fee + is_current, abs(ps - local_pn_pos))
                 picked = min(all_p, key=_price_score)
                 ps, pe, amt, cur, raw_p = picked
                 abs_s = win_start + ps
@@ -1710,15 +1735,17 @@ class LiveResearchProvider(ResearchProvider):
             c_end = min(len(text), company_match.end() + 90)
             ctx = text[c_start:c_end].strip()
             ctx_low = ctx.lower()
-            has_buyer_signal = bool(
+            # M5: Require explicit purchase/procurement phrasing AND exact PN in same window; never match 'awarded best reseller'
+            is_award_noise = bool(re.search(r"awarded\s+(?:best|top|premier|partner|reseller)", ctx_low))
+            has_buyer_signal = (not is_award_noise) and exact_part_number_match(part_number, ctx) and bool(
                 re.search(
-                    r"\b(procured|purchased|bought|tender|awarded|contract|deployed|operates|data cent(?:er|re)|maintenance|repair)\b",
+                    r"\b(procured|purchased|bought|purchase order|rfq|tender|awarded contract)\b",
                     ctx_low,
                 )
             )
             if has_buyer_signal and not any(n in ctx_low for n in nav_noise):
                 is_confirmed = bool(
-                    re.search(r"\b(procured|purchased|bought|tender|awarded|contract)\b", ctx_low)
+                    re.search(r"\b(procured|purchased|bought|purchase order|tender|awarded contract)\b", ctx_low)
                 )
                 email_m = re.search(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", text)
                 phone_m = re.search(r"(?:\+\d{1,3}[\s\-]?)?(?:\(?\d{3}\)?[\s\-]?\d{3}[\s\-]?\d{4})", text)
@@ -1742,29 +1769,7 @@ class LiveResearchProvider(ResearchProvider):
                     )
                 )
                 buyer_emitted = True
-        if not buyer_emitted:
-            # Also surface active B2B hardware dealers/brokers handling this part when they publish contact info
-            email_m = re.search(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", text)
-            phone_m = re.search(r"(?:\+\d{1,3}[\s\-]?)?(?:\(?\d{3}\)?[\s\-]?\d{3}[\s\-]?\d{4})", text)
-            if (email_m or phone_m) and root_domain:
-                contact_parts = [m.group(0) for m in (email_m, phone_m) if m]
-                dealer_name = root_domain.split(".")[0].capitalize() + f" ({root_domain})"
-                c_snip = (email_m or phone_m).group(0)
-                idx_c = text.find(c_snip)
-                c_ctx = text[max(0, idx_c - 40) : min(len(text), idx_c + 60)].strip()
-                claims.append(
-                    RawFactClaim(
-                        category="buyer",
-                        field_name="buyer",
-                        value={
-                            "company_name": f"{dealer_name} [Active Dealer/Broker]",
-                            "country": "Not found",
-                            "signal": "related_industry",
-                            "machines_linked": [f"Contact: {', '.join(contact_parts)}"],
-                        },
-                        evidence=_ev("company", c_ctx),
-                    )
-                )
+        # M5: Never turn arbitrary emails/phones on a seller or google.com page into a fake buyer/dealer lead
         return claims
 
 

@@ -289,12 +289,19 @@ def _parse_supplier_prices(result: PartResearchResult) -> list[tuple[float, str,
 
 
 def _format_resale_value(result: PartResearchResult) -> str:
-    prices = _parse_supplier_prices(result)
-    if not prices:
+    # M11: Never mix different currencies in a single price range; convert to EUR when comparing multiple
+    eur_items: list[tuple[float, str]] = []
+    for s in result.suppliers:
+        amt, cur, raw = _shared_parse_price(s.asking_price or "")
+        eur = _shared_to_eur(amt, cur) if amt and cur else None
+        if eur is not None:
+            eur_items.append((eur, f"{raw} ({s.supplier_name})"))
+    if not eur_items:
         return "Not found"
-    if len(prices) == 1:
-        return f"{prices[0][1]} (1 supplier)"
-    return f"{prices[0][1]} - {prices[-1][1]} ({len(prices)} suppliers)"
+    eur_items.sort(key=lambda x: x[0])
+    if len(eur_items) == 1:
+        return f"~€{eur_items[0][0]:,.2f} [{eur_items[0][1]}]"
+    return f"~€{eur_items[0][0]:,.2f} - €{eur_items[-1][0]:,.2f} ({len(eur_items)} exact-PN listings)"
 
 
 def _public_stock_summary(result: PartResearchResult) -> str:
@@ -319,20 +326,25 @@ def map_country_to_region(country: str) -> str:
 
 
 def _regional_presence_summary(result: PartResearchResult) -> str:
-    """Count public supplier/source presence by region (Americas, Europe, Asia)."""
-    americas, europe, asia = 0, 0, 0
-    eu_tlds = (".uk", ".eu", ".de", ".lt", ".nl", ".no", ".be", ".fr", ".ru", ".cz", ".ro")
-    asia_tlds = (".in", ".ae", ".sg", ".jp", ".cn", ".kr")
+    """L5: Count public source presence by region using exact hostname TLD (never substring match)."""
+    from urllib.parse import urlparse as _urlparse
+    americas, europe, asia, unverified = 0, 0, 0, 0
+    eu_tlds = (".uk", ".eu", ".de", ".lt", ".nl", ".no", ".be", ".fr", ".ru", ".cz", ".ro", ".es", ".it", ".pl", ".se", ".at", ".ch")
+    asia_tlds = (".in", ".ae", ".sg", ".jp", ".cn", ".kr", ".tw", ".my", ".th", ".hk")
+    am_tlds = (".us", ".ca", ".mx", ".br")
     for u in result.details.source_urls:
-        low = u.lower()
-        if any(t in low for t in eu_tlds):
+        host = _urlparse(u or "").netloc.lower().split(":")[0]
+        tld = "." + host.rsplit(".", 1)[-1] if "." in host else ""
+        if tld in eu_tlds:
             europe += 1
-        elif any(t in low for t in asia_tlds):
+        elif tld in asia_tlds:
             asia += 1
-        else:
+        elif tld in am_tlds:
             americas += 1
+        else:
+            unverified += 1
     return (
-        f"Public listings by region — Americas: {americas}, Europe: {europe}, Asia: {asia} "
+        f"Public listings by region — Americas: {americas}, Europe: {europe}, Asia: {asia}, Global/Unverified: {unverified} "
         "(Exact 6/3/1-month unit sales volume not published on public web)"
     )
 
@@ -347,8 +359,9 @@ def build_rel_summary_rows(
     for idx, r in enumerate(results, start=1):
         sens = storage.get_sensitive(r.part_number) if storage is not None else None
         prices = _parse_supplier_prices(r)
+        # M12: Never substitute supplier stock for internal inventory QTY
         internal_qty = (sens.extra.get("QTY") or sens.extra.get("qty")) if sens else None
-        qty_val = internal_qty or _public_stock_summary(r)
+        qty_val = internal_qty if internal_qty not in (None, "") else "Not provided"
         if show_sensitive and sens is not None:
             cost_val = sens.cost or ""
             sales_val = sens.sales or ""
@@ -418,20 +431,6 @@ USD_TO_EUR_RATE = 0.86
 GBP_TO_EUR_RATE = 1.17
 INR_TO_EUR_RATE = 1.0 / 91.0
 
-POTENTIAL_BUYERS_DIRECTORY: list[tuple[str, str, str, str, str, str]] = [
-    ("ServerPartDeals", "Americas (USA)", "407-331-3000", "Sales@ServerPartDeals.com (sales inbox)", "Buys servers and server components", "https://serverpartdeals.com/pages/sell-your-enterprise-servers"),
-    ("exIT Technologies", "Americas (USA)", "+1-239-596-2254 (unconfirmed)", "sales@exittechnologies.com", "Server buyback — verify phone on site", "https://exittechnologies.com/sell/servers/"),
-    ("Big Data Supply", "Americas (USA)", "(800) 905-7329", "support@BigDataSupplyInc.com", "Buys used servers", "https://bigdatasupply.com/sell-your-i-t-equipment/servers/"),
-    ("Filmar Technologies", "Americas (USA)", "+1-586-580-2524", "hello@filmar.com", "Buys used HPE servers and surplus IT", "https://filmar.com/we-buy-used-hp-hpe-proliant-servers-sell-computer-hardware/"),
-    ("ServerBuyback (Maxicom)", "Americas, Asia, Middle East", "-", "purchase@serverbuyback.com", "Buys enterprise SSD/HDD in bulk", "https://serverbuyback.com/storage-buyback"),
-    ("Flagship Technologies", "Americas (USA)", "800-416-8900", "-", "Buys used server equipment", "https://store.flagshiptech.com/sell-us-your-server-equipment/"),
-    ("WeBuyBackElectronics", "Americas (USA)", "+1 689-344-5709", "-", "Bulk server buyback", "https://webuybackelectronics.com/sell-servers/"),
-    ("server-parts.eu", "Europe (Hungary)", "-", "Use contact form on website", "Buys servers, storage, memory and parts", "https://www.server-parts.eu/"),
-    ("VSTL (Value Smart Trading)", "Asia (Hong Kong)", "+852 8199 9218", "contact@vstl.hk", "Buys excess and pulled SSDs", "https://vstl.hk/sell-your-ssd-inventory/"),
-    ("Maxicom Singapore", "Asia (Singapore)", "+65 9747 6071 (WhatsApp)", "-", "SSD / HDD buyback", "https://www.maxicom.sg/ssd-hdd-buyback-in-singapore/"),
-]
-
-
 def _parse_numeric(raw_val: object) -> Optional[float]:
     if raw_val is None:
         return None
@@ -455,20 +454,17 @@ _RESELLER_SUFFIX_RE = re.compile(
 
 
 def _lowest_resale_with_source(result: PartResearchResult) -> tuple[Optional[float], str]:
-    """Return (lowest_eur, source_url) across verified supplier/alternative listings."""
+    """L6: Return (lowest_eur, source_url) for EXACT-part supplier listings only (keep alternatives separate)."""
     candidates: list[tuple[float, str]] = []
     for s in result.suppliers:
         eur = _price_to_eur(s.asking_price or "")
-        if eur is not None and eur >= 10.0:
+        if eur is not None and eur > 0:
             candidates.append((eur, s.source_url or ""))
     if not candidates:
-        for a in result.alternatives:
-            eur = _price_to_eur(a.reason or "")
-            if eur is not None and eur >= 10.0:
-                candidates.append((eur, a.source_url or ""))
-    if not candidates:
         return None, ""
-    return min(candidates, key=lambda x: x[0])
+    substantive = [c for c in candidates if c[0] >= 10.0]
+    pool = substantive if substantive else candidates
+    return min(pool, key=lambda x: x[0])
 
 
 def _clean_part_token(tok: str, own_pn: str) -> bool:
@@ -491,7 +487,6 @@ def _split_alt_numbers(result: PartResearchResult) -> tuple[str, str]:
     """Separate HPE/OEM option numbers from relevant manufacturing part numbers."""
     hp_alts: list[str] = []
     mfg_parts: list[str] = []
-    desc_low = (result.original_description or "").lower()
     for num in result.matching_numbers:
         nu = num.strip()
         if not _clean_part_token(nu, result.part_number):
@@ -500,9 +495,6 @@ def _split_alt_numbers(result: PartResearchResult) -> tuple[str, str]:
             if nu not in hp_alts:
                 hp_alts.append(nu)
         elif re.search(r"-001$", nu, re.IGNORECASE):
-            # Only keep -001 spare cross-refs if not known cross-category collision
-            if "nvme" in desc_low and nu.upper() == "782995-001":
-                continue
             if nu not in hp_alts:
                 hp_alts.append(nu)
         else:
@@ -567,8 +559,17 @@ def _extract_qty_cost_sales(
             qty_val = _parse_numeric(v)
             if qty_val is not None:
                 break
-    cost_val = _parse_numeric(sens.cost)
-    sales_val = _parse_numeric(sens.sales)
+    # M11: Convert currency-tagged Cost/Sales to EUR instead of mislabeling $450 as €450
+    def _to_eur_keep_plain(raw_v: Optional[str]) -> Optional[float]:
+        if raw_v in (None, ""):
+            return None
+        amt, cur, _ = _shared_parse_price(str(raw_v))
+        if amt is not None and cur is not None:
+            return _shared_to_eur(amt, cur)
+        return _parse_numeric(raw_v)
+
+    cost_val = _to_eur_keep_plain(sens.cost)
+    sales_val = _to_eur_keep_plain(sens.sales)
     return qty_val, cost_val, sales_val
 
 
@@ -915,19 +916,20 @@ def export_excel(
     else:
         ws.write_number(total_row, 3, 0, total_qty_fmt)
 
-    # Notes section matching user's exact template
+    # L4: Honest dynamic notes based on the actual report run and dated exchange rate
+    today_str = datetime.now().strftime("%Y-%m-%d")
     note_row = total_row + 2
-    ws.write_string(note_row, 1, "Yellow cells are for your own figures (selling price and sales records).", note_fmt)
-    ws.write_string(note_row + 1, 1, "USD to EUR rate:", note_fmt)
+    ws.write_string(note_row, 1, "Yellow cells are for your own figures (selling price and regional unit sales).", note_fmt)
+    ws.write_string(note_row + 1, 1, f"Approx. USD to EUR rate ({today_str}):", note_fmt)
     ws.write_number(note_row + 1, 2, USD_TO_EUR_RATE, note_rate_fmt)
     ws.merge_range(
         note_row + 2, 1, note_row + 2, 10,
-        "Rate is approximate (older eBay.de conversions). Resale value is a seller's asking price (new or refurbished, see earlier price file), not what a buyer will pay you.",
+        "Market resale value is the lowest verified exact-PN seller asking price converted to EUR (see Price Listings tab for source links, condition, and alternative-product listings). Asking prices are not guaranteed buyer offers.",
         note_fmt,
     )
     ws.merge_range(
         note_row + 3, 1, note_row + 3, 10,
-        "'Not confirmed' means my searches did not establish it. Cost is the price on your list.",
+        "'Not confirmed' / 'Not verified' means verified public sources did not establish the value. Cost and QTY come solely from your uploaded file.",
         note_fmt,
     )
 
@@ -1039,11 +1041,7 @@ def export_excel(
                 b.source_url or "",
             ))
 
-    # Append reference public buyback directory (matching user's exact format)
-    for row_tuple in POTENTIAL_BUYERS_DIRECTORY:
-        if row_tuple[0].lower() not in seen_companies:
-            seen_companies.add(row_tuple[0].lower())
-            buyer_rows.append(row_tuple)
+    # L3: Zero hardcoded product-specific buyback lists — show ONLY dynamically discovered buyers from verified sources
 
     for idx, (comp, region, phone, email, desc, src_url) in enumerate(buyer_rows, start=1):
         row = idx
@@ -1061,10 +1059,16 @@ def export_excel(
         else:
             ws_pb.write_string(row, 6, src_url or "-", tf)
 
-    disc_row = len(buyer_rows) + 2
+    if not buyer_rows:
+        ws_pb.merge_range(
+            1, 0, 1, 6,
+            "No verified public buyers with exact part-number purchase proof were found for these items. Public resellers are listed in the 'Price Listings' tab.",
+            note_fmt,
+        )
+    disc_row = max(len(buyer_rows), 1) + 2
     ws_pb.merge_range(
         disc_row, 1, disc_row, 6,
-        "These companies advertise that they buy server hardware. They are not ranked as the largest buyers, and none is confirmed to want a particular part number.",
+        "Only buyers discovered dynamically from verified public sources are shown. Always confirm purchase intent and contact details directly.",
         note_fmt,
     )
 
@@ -1363,7 +1367,7 @@ def export_pdf(
     story.append(Paragraph("Notes, Sources & Status Definitions", section_style))
     notes_tbl = RLTable([
         [_p("Research Date", field_style), _p(generated_str, val_style)],
-        [_p("Sources Checked", field_style), _p("Approved public manufacturer, distributor, reseller, and tender pages discovered via Google Search (Serper) and verified against fetched page text.", val_style)],
+        [_p("Sources Checked", field_style), _p("Dynamic public web sources checked at runtime (SearXNG / Serper / HTTPX / Firecrawl when online, or clearly labeled Demo fixtures). Always confirm prices and contacts directly before quoting.", val_style)],
         [_p("Status: Found", field_style), _p("Product identity, manufacturer, or supplier listings verified against saved source pages.", val_style)],
         [_p("Status: Conflict", field_style), _p("Two or more sources disagree (e.g., lifecycle or spec); both claims are preserved for human review.", val_style)],
         [_p("Status: Not found", field_style), _p("No verified public web record was found; values are never guessed.", val_style)],

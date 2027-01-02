@@ -49,6 +49,8 @@ serializer = URLSafeTimedSerializer(SECRET_KEY, salt="rel-intel-session")
 storage = Storage(DB_PATH)
 JOBS: dict[str, dict[str, Any]] = {}
 JOBS_LOCK = threading.Lock()
+LOGIN_ATTEMPTS: dict[str, list[float]] = {}
+LOGIN_LOCK = threading.Lock()
 
 app = FastAPI(
     title="REL Group – Global Intelligence",
@@ -189,8 +191,14 @@ def _research_single(part: PartInput, country_list: list[str], provider_name: st
             or cached.manufacturer.name != "Not found"
             or bool(cached.suppliers)
         )
-        # Never lock in an empty 'Not found' record when running live web mode
-        if has_data or provider_name == "demo":
+        is_demo_cached = any("example.com" in (u or "") for u in cached.details.source_urls) or (
+            cached.status == "demo"
+        )
+        desc_matches = (cached.original_description or "").strip().lower() == (part.description or "").strip().lower()
+        # M2: Never serve demo results for a live run, and require matching description
+        if provider_name == "live" and is_demo_cached:
+            cached = None
+        elif (has_data or provider_name == "demo") and desc_matches:
             return cached, True
     res_provider = get_provider(provider_name)
     raw_claims, pages = res_provider.research_part(part, country_list)
@@ -214,11 +222,23 @@ def index() -> FileResponse:
 
 
 @app.post("/api/login")
-def login(payload: LoginPayload, response: Response) -> dict[str, Any]:
+def login(payload: LoginPayload, request: Request, response: Response) -> dict[str, Any]:
+    client_ip = request.client.host if request.client else "unknown"
     username = payload.username.strip()
+    rl_key = f"{client_ip}:{username.lower()}"
+    now = time.time()
+    with LOGIN_LOCK:
+        recent = [t for t in LOGIN_ATTEMPTS.get(rl_key, []) if now - t < 60.0]
+        if len(recent) >= 5:
+            raise HTTPException(status_code=429, detail="Too many login attempts. Try again in 60 seconds.")
+        LOGIN_ATTEMPTS[rl_key] = recent
     role = storage.authenticate(username, payload.password)
     if role is None:
-        raise HTTPException(status_code=401, detail="Invalid username or password.")
+        with LOGIN_LOCK:
+            LOGIN_ATTEMPTS.setdefault(rl_key, []).append(now)
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+    with LOGIN_LOCK:
+        LOGIN_ATTEMPTS.pop(rl_key, None)
     token = serializer.dumps({"username": username})
     response.set_cookie(
         key=SESSION_COOKIE,
@@ -404,7 +424,8 @@ async def upload_and_run(
             detail=f"Role '{role.value}' is read-only and cannot run research.",
         )
 
-    filename = file.filename or "upload.xlsx"
+    raw_filename = file.filename or "upload.xlsx"
+    filename = Path(raw_filename.replace("\\", "/")).name or "upload.xlsx"
     suffix = Path(filename).suffix.lower()
     if suffix not in {".xlsx", ".csv"}:
         raise HTTPException(
@@ -416,8 +437,9 @@ async def upload_and_run(
     if provider_clean not in {"demo", "live"}:
         raise HTTPException(status_code=400, detail="Provider must be 'demo' or 'live'.")
 
+    # S1: Never trust client-supplied path; write to a random safe filename
     tmp_dir = Path(tempfile.mkdtemp(prefix="rel_upload_"))
-    tmp_path = tmp_dir / filename
+    tmp_path = tmp_dir / f"{uuid.uuid4().hex}{suffix}"
     try:
         with tmp_path.open("wb") as fh:
             shutil.copyfileobj(file.file, fh)
@@ -430,7 +452,7 @@ async def upload_and_run(
         country_list = _parse_countries(countries)
         run_id = storage.record_run(ingest, username, country_list, provider_clean)
         for part in ingest.valid_parts:
-            storage.save_sensitive(part.part_number, part.sensitive)
+            storage.merge_sensitive(part.part_number, part.sensitive)
 
         job_id = uuid.uuid4().hex[:12]
         total_parts = len(ingest.valid_parts)
@@ -620,9 +642,10 @@ def ai_market_analyze(
     try:
         res = analyze_part_market(part_number, description=desc)
     except Exception as exc:
+        # S3: Never expose raw exception text (could contain URL/headers/secrets)
         raise HTTPException(
             status_code=502,
-            detail=f"Gemini live market analysis unavailable: {exc}",
+            detail=f"Gemini live market analysis unavailable ({type(exc).__name__}). Check server configuration.",
         ) from exc
     storage.log_action(username, "gemini_market_analysis", part_number, f"sources={len(res.sources)}")
     return res.model_dump()
@@ -645,7 +668,8 @@ def download_job_excel(
         raise HTTPException(status_code=400, detail="No researched parts available for this upload.")
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
     suffix = "admin" if can_view_sensitive(role) else "team"
-    out_path = REPORTS_DIR / f"{Path(source_file).stem}_{suffix}.xlsx"
+    safe_stem = "".join(c for c in Path(source_file).stem if c.isalnum() or c in "-_ ")[:48].strip() or "upload"
+    out_path = REPORTS_DIR / f"{safe_stem}_{suffix}.xlsx"
     export_excel(results, out_path, storage=storage, show_sensitive=can_view_sensitive(role))
     return FileResponse(
         out_path,

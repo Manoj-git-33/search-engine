@@ -7,3 +7,4 @@ __pycache__/
 services/searxng/.env
 services/searxng/core-config/
 services/firecrawl/.env
+reports/

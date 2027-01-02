@@ -247,19 +247,19 @@ function renderMarketBars(rows) {
     wrap.innerHTML = `<div class="empty-state">No country market data yet. Upload an Excel file to begin.</div>`;
     return;
   }
-  const maxTotal = Math.max(1, ...rows.map((r) => (r.suppliers || 0) + (r.total_buyers || 0)));
+  const maxTotal = Math.max(1, ...rows.map((r) => (r.suppliers || 0) + (r.buyers || 0)));
   wrap.innerHTML = rows
     .map((r) => {
       const supW = ((r.suppliers || 0) / maxTotal) * 100;
-      const buyW = ((r.total_buyers || 0) / maxTotal) * 100;
+      const buyW = ((r.buyers || 0) / maxTotal) * 100;
       return `
         <div class="market-row">
           <div class="market-country">${esc(r.country)}</div>
-          <div class="bar-track" title="Suppliers: ${r.suppliers}, Buyers: ${r.total_buyers}">
+          <div class="bar-track" title="Suppliers: ${r.suppliers}, Buyers: ${r.buyers}">
             <div class="bar-seg-sup" style="width:${supW}%"></div>
             <div class="bar-seg-buy" style="width:${buyW}%"></div>
           </div>
-          <div class="market-counts">${r.suppliers} sup · ${r.total_buyers} buy</div>
+          <div class="market-counts">${r.suppliers} sup · ${r.buyers} buy</div>
         </div>`;
     })
     .join("");
@@ -987,13 +987,6 @@ async function handleReview(findingId, approve) {
 document.addEventListener("DOMContentLoaded", () => {
   // Login
   document.getElementById("login-form").addEventListener("submit", handleLogin);
-  document.querySelectorAll(".demo-role-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.getElementById("login-username").value = btn.dataset.user;
-      document.getElementById("login-password").value = btn.dataset.pass;
-      document.getElementById("login-form").requestSubmit();
-    });
-  });
   document.getElementById("logout-btn").addEventListener("click", handleLogout);
 
   // Navigation

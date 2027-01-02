@@ -48,10 +48,10 @@ def normalize_condition(raw: Optional[str]) -> str:
         return "Refurbished"
     if "pull" in val or "pull-out" in val or "removed" in val:
         return "Pulled"
-    if "used" in val or "pre-owned" in val or "second" in val:
-        return "Used"
-    if "new" in val or "factory sealed" in val or "sealed" in val:
+    if "unused" in val or "new" in val or "factory sealed" in val or "sealed" in val:
         return "New"
+    if re.search(r"\bused\b", val) or "pre-owned" in val or "second" in val:
+        return "Used"
     return raw.strip() if raw else "Not published"
 
 

@@ -114,7 +114,7 @@ def verify_claims(
             )
             continue
 
-        # Require claimed value to actually appear inside the quoted snippet for scalar values
+        # M6: Require claimed value to actually appear inside the quoted snippet for EVERY category
         val_check_failed = False
         snip_norm = _norm(snippet)
         if claim.category == "matching_number" and isinstance(claim.value, str):
@@ -123,11 +123,25 @@ def verify_claims(
         elif claim.category == "supplier" and isinstance(claim.value, dict):
             raw_p = str(claim.value.get("asking_price") or "")
             if raw_p and raw_p not in ("Price unavailable", "Not found"):
-                # Allow unit-price conversion if pack price is inside snippet
                 p_amt, _, p_raw = parse_price_with_currency(raw_p)
                 snip_amt, _, _ = parse_price_with_currency(snippet)
-                if p_raw and _norm(p_raw) not in snip_norm and (snip_amt is None or p_amt is None):
-                    val_check_failed = True
+                if p_raw and _norm(p_raw) not in snip_norm:
+                    # Only permit pack-unit conversion when snippet contains a pack/lot marker & numeric match
+                    is_pack_unit = "pack" in str(claim.value.get("condition", "")).lower() and snip_amt is not None and p_amt is not None and snip_amt > p_amt
+                    if not is_pack_unit:
+                        val_check_failed = True
+        elif claim.category == "buyer" and isinstance(claim.value, dict):
+            cname = _norm(str(claim.value.get("company_name") or "").replace("[active dealer/broker]", ""))
+            if not cname or len(cname) < 3 or cname not in snip_norm:
+                val_check_failed = True
+        elif claim.category == "manufacturer" and isinstance(claim.value, dict):
+            mname = _norm(str(claim.value.get("name") or ""))
+            tokens = [t for t in re.split(r"[\s()/]+", mname) if len(t) >= 3]
+            if tokens and not any(t in snip_norm for t in tokens):
+                val_check_failed = True
+        elif claim.category == "part_detail" and claim.field_name == "product_name" and isinstance(claim.value, str):
+            if len(_norm(snippet)) < 6:
+                val_check_failed = True
         if val_check_failed:
             rejected.append(
                 VerifiedFinding(
