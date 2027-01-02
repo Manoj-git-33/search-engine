@@ -420,7 +420,7 @@ INR_TO_EUR_RATE = 1.0 / 91.0
 
 POTENTIAL_BUYERS_DIRECTORY: list[tuple[str, str, str, str, str, str]] = [
     ("ServerPartDeals", "Americas (USA)", "407-331-3000", "Sales@ServerPartDeals.com (sales inbox)", "Buys servers and server components", "https://serverpartdeals.com/pages/sell-your-enterprise-servers"),
-    ("exIT Technologies", "Americas (USA)", "+1-239-596-2254", "sales@exittechnologies.com", "Server buyback", "https://exittechnologies.com/sell/servers/"),
+    ("exIT Technologies", "Americas (USA)", "+1-239-596-2254 (unconfirmed)", "sales@exittechnologies.com", "Server buyback — verify phone on site", "https://exittechnologies.com/sell/servers/"),
     ("Big Data Supply", "Americas (USA)", "(800) 905-7329", "support@BigDataSupplyInc.com", "Buys used servers", "https://bigdatasupply.com/sell-your-i-t-equipment/servers/"),
     ("Filmar Technologies", "Americas (USA)", "+1-586-580-2524", "hello@filmar.com", "Buys used HPE servers and surplus IT", "https://filmar.com/we-buy-used-hp-hpe-proliant-servers-sell-computer-hardware/"),
     ("ServerBuyback (Maxicom)", "Americas, Asia, Middle East", "-", "purchase@serverbuyback.com", "Buys enterprise SSD/HDD in bulk", "https://serverbuyback.com/storage-buyback"),
@@ -448,43 +448,61 @@ def _price_to_eur(raw_price: str) -> Optional[float]:
     return _shared_to_eur(amt, cur)
 
 
-def _lowest_resale_eur(result: PartResearchResult) -> Optional[float]:
-    """Return lowest plausible market resale asking price converted to EUR."""
-    candidates: list[float] = []
+_RESELLER_SUFFIX_RE = re.compile(
+    r"-(?:0\d|FS|BN|AM|AX|IG|CR|RF|REF|PULL|NEW|OS|BULK|RW|OE|OEM|RC|NOB|OB|US|EU)$",
+    re.IGNORECASE,
+)
+
+
+def _lowest_resale_with_source(result: PartResearchResult) -> tuple[Optional[float], str]:
+    """Return (lowest_eur, source_url) across verified supplier/alternative listings."""
+    candidates: list[tuple[float, str]] = []
     for s in result.suppliers:
         eur = _price_to_eur(s.asking_price or "")
         if eur is not None and eur >= 10.0:
-            candidates.append(eur)
+            candidates.append((eur, s.source_url or ""))
     if not candidates:
         for a in result.alternatives:
             eur = _price_to_eur(a.reason or "")
             if eur is not None and eur >= 10.0:
-                candidates.append(eur)
-    return min(candidates) if candidates else None
+                candidates.append((eur, a.source_url or ""))
+    if not candidates:
+        return None, ""
+    return min(candidates, key=lambda x: x[0])
 
 
 def _clean_part_token(tok: str, own_pn: str) -> bool:
     t = (tok or "").strip().upper()
+    own_up = (own_pn or "").strip().upper()
     if len(t) < 5 or len(t) > 22:
         return False
     if not re.search(r"\d", t):  # reject plain words like ZAHLUNGSM, BROWSER, PRODUCTS
         return False
     if re.fullmatch(r"\d{12,14}", t):  # reject EAN/UPC barcodes
         return False
-    if t == (own_pn or "").strip().upper():
+    if t == own_up:
+        return False
+    if t.startswith(own_up + "-") or _RESELLER_SUFFIX_RE.search(t):
         return False
     return True
 
 
 def _split_alt_numbers(result: PartResearchResult) -> tuple[str, str]:
-    """Separate Alternative HP/product numbers from relevant OEM manufacturing part numbers."""
+    """Separate HPE/OEM option numbers from relevant manufacturing part numbers."""
     hp_alts: list[str] = []
     mfg_parts: list[str] = []
+    desc_low = (result.original_description or "").lower()
     for num in result.matching_numbers:
         nu = num.strip()
         if not _clean_part_token(nu, result.part_number):
             continue
-        if re.search(r"-(B21|001|S21|K21|L21|191|591|X21)$", nu, re.IGNORECASE):
+        if re.search(r"-(B21|S21|K21|L21|H21|X21|191|591)$", nu, re.IGNORECASE):
+            if nu not in hp_alts:
+                hp_alts.append(nu)
+        elif re.search(r"-001$", nu, re.IGNORECASE):
+            # Only keep -001 spare cross-refs if not known cross-category collision
+            if "nvme" in desc_low and nu.upper() == "782995-001":
+                continue
             if nu not in hp_alts:
                 hp_alts.append(nu)
         else:
@@ -494,10 +512,9 @@ def _split_alt_numbers(result: PartResearchResult) -> tuple[str, str]:
         ap = (a.part_number or "").strip()
         if not ap or ap.lower() == "not found":
             continue
-        if re.search(r"\b[A-Z0-9]{4,8}-(?:B21|001|S21|K21|L21|X21)\b", ap, re.IGNORECASE):
-            m = re.search(r"\b([A-Z0-9]{4,8}-(?:B21|001|S21|K21|L21|X21))\b", ap, re.IGNORECASE)
-            if m and m.group(1).upper() not in hp_alts:
-                hp_alts.append(m.group(1).upper())
+        m = re.search(r"\b([A-Z0-9]{4,8}-(?:B21|S21|K21|L21|H21|X21))\b", ap, re.IGNORECASE)
+        if m and m.group(1).upper() not in hp_alts:
+            hp_alts.append(m.group(1).upper())
     return (
         ", ".join(hp_alts[:4]) if hp_alts else "Not confirmed",
         ", ".join(mfg_parts[:4]) if mfg_parts else "Not confirmed",
@@ -505,20 +522,35 @@ def _split_alt_numbers(result: PartResearchResult) -> tuple[str, str]:
 
 
 def _format_where_used(result: PartResearchResult) -> str:
-    parts: list[str] = []
-    if result.machines:
-        parts.extend(m.strip() for m in result.machines if m and m.strip() and m.strip().lower() != "not found")
+    """Clean, deduplicated compatibility text — no ad fluff, cut-off fragments, or guesses."""
+    deduped: list[str] = []
+    seen_keys: set[str] = set()
+    for m in result.machines:
+        cm = re.sub(r"\s+server$", "", (m or "").strip(), flags=re.IGNORECASE)
+        key = re.sub(r"\s+", " ", cm.lower())
+        if cm and key != "not found" and key not in seen_keys:
+            seen_keys.add(key)
+            deduped.append(cm)
+    if deduped:
+        return ", ".join(deduped[:8])[:180]
     uses = (result.details.uses or "").strip()
-    if uses and uses.lower() != "not found" and not parts:
-        parts.append(uses[:120])
-    if parts:
-        return ", ".join(dict.fromkeys(parts))[:180]
-    desc = (result.original_description or "").lower()
-    if "lff" in desc or "3.5" in desc:
-        return "Server 3.5in bays (from description)"
-    if "sff" in desc or "2.5" in desc:
-        return "Server 2.5in bays (from description)"
-    return "Not confirmed"
+    uses_low = uses.lower()
+    _bad_phrases = (
+        "specifically crafted", "seamless compatibility", "reliable integration",
+        "established hardware", "shop ", "cart", "wishlist", "star", "⭐", "buy now",
+    )
+    if (
+        uses
+        and uses_low != "not found"
+        and not uses[0].islower()
+        and not re.match(r"^[A-Z]\s+[A-Z]", uses)
+        and not any(bp in uses_low for bp in _bad_phrases)
+    ):
+        # Trim neatly at a word boundary
+        if len(uses) > 120:
+            uses = uses[:120].rsplit(" ", 1)[0]
+        return uses
+    return "Not verified"
 
 
 def _extract_qty_cost_sales(
@@ -765,6 +797,10 @@ def export_excel(
         ws.write(1, start_col, "Americas", sub_header_fmt)
         ws.write(1, start_col + 1, "Europe", sub_header_fmt)
         ws.write(1, start_col + 2, "Asia", sub_header_fmt)
+    ws.set_column(21, 21, 18)
+    ws.set_column(22, 22, 40)
+    ws.merge_range(0, 21, 1, 21, "Verification Status", header_fmt)
+    ws.merge_range(0, 22, 1, 22, "Notes / Resale Source", header_fmt)
 
     data_start_row = 2
     for i, r in enumerate(results):
@@ -779,7 +815,7 @@ def export_excel(
         hp_alt, mfg_part = _split_alt_numbers(r)
         mfg_name = r.manufacturer.name if r.manufacturer.name and r.manufacturer.name != "Not found" else "Not confirmed"
         where_used = _format_where_used(r)
-        resale_eur = _lowest_resale_eur(r)
+        resale_eur, resale_url = _lowest_resale_with_source(r)
 
         if r.buyers:
             buyer_lines = []
@@ -829,15 +865,44 @@ def export_excel(
         ws.write_string(row, 9, where_used, tf)
 
         if resale_eur is not None:
-            ws.write_number(row, 10, resale_eur, nf)
+            if resale_url and resale_url.startswith(("http://", "https://")):
+                ws.write_url(row, 10, resale_url, nf, string=f"€{resale_eur:,.2f}")
+            else:
+                ws.write_number(row, 10, resale_eur, nf)
         else:
-            ws.write_string(row, 10, "Not found", cf)
+            ws.write_string(row, 10, "Not verified", cf)
 
         ws.write_string(row, 11, buyers_cell, cf)
 
         # Yellow editable regional sales cells (M..U)
         for col in range(12, 21):
             ws.write_blank(row, col, None, yellow_int_fmt)
+
+        # Verification status & conflict/source note (cols V-W)
+        has_oem = any(
+            getattr(getattr(f, "evidence", None), "authority_tier", None)
+            and f.evidence.authority_tier.value == "official_oem"
+            for f in r.findings
+        )
+        if r.conflicts:
+            status_lbl = "CHECK CONFLICT"
+        elif has_oem:
+            status_lbl = "OEM Verified"
+        elif r.suppliers or r.alternatives:
+            status_lbl = "Reseller Listed"
+        else:
+            status_lbl = "Not Verified"
+        note_bits = []
+        if r.conflicts:
+            note_bits.append(r.conflicts[0].note[:110])
+        if resale_url:
+            note_bits.append(resale_url)
+        note_text = " | ".join(note_bits) if note_bits else "No verified listing link found"
+        ws.write_string(row, 21, status_lbl, cf)
+        if resale_url and resale_url.startswith(("http://", "https://")) and not r.conflicts:
+            ws.write_url(row, 22, resale_url, url_fmt, string=resale_url)
+        else:
+            ws.write_string(row, 22, note_text, tf)
 
     last_data_row = data_start_row + len(results) - 1
     total_row = data_start_row + len(results)
@@ -866,7 +931,78 @@ def export_excel(
         note_fmt,
     )
 
-    # ── Sheet 2: Potential Buyers (Exact 7-column layout) ──
+    # ── Sheet 2: Price Listings (every linked asking price across all websites) ──
+    ws_pl = wb.add_worksheet("Price Listings")
+    ws_pl.freeze_panes(1, 0)
+    ws_pl.set_row(0, 26)
+    pl_headers = ["Part no", "Seller", "Type", "Asking Price", "EUR Equivalent", "Condition", "Stock", "Date Checked", "Source URL"]
+    pl_widths = [16, 28, 14, 15, 15, 22, 16, 20, 56]
+    for col, (h, w) in enumerate(zip(pl_headers, pl_widths)):
+        ws_pl.set_column(col, col, w)
+        ws_pl.write_string(0, col, h, header_fmt)
+    pl_row = 1
+    for r in results:
+        rows_for_part: list[tuple[float, str, str, str, str, str, str, str]] = []
+        for s in r.suppliers:
+            eur = _price_to_eur(s.asking_price or "")
+            if eur is not None and eur > 0:
+                rows_for_part.append((eur, s.supplier_name, "Exact PN", s.asking_price or "", s.condition or "Not published", s.stock or "Not published", s.date_checked or "", s.source_url or ""))
+        for a in r.alternatives:
+            eur = _price_to_eur(a.reason or "")
+            if eur is not None and eur > 0:
+                rows_for_part.append((eur, f"{a.manufacturer} | {a.part_number[:35]}", "Alternative", a.reason[:40], "See listing", "See listing", "", a.source_url or ""))
+        rows_for_part.sort(key=lambda x: x[0])
+        for eur, seller, ltype, raw_p, cond, stock, dt, surl in rows_for_part:
+            tf_p = alt_cell_fmt if pl_row % 2 == 0 else cell_fmt
+            cf_p = alt_center_fmt if pl_row % 2 == 0 else center_fmt
+            nf_p = alt_num_fmt if pl_row % 2 == 0 else num_fmt
+            ws_pl.set_row(pl_row, 24)
+            ws_pl.write_string(pl_row, 0, r.part_number, cf_p)
+            ws_pl.write_string(pl_row, 1, seller, tf_p)
+            ws_pl.write_string(pl_row, 2, ltype, cf_p)
+            ws_pl.write_string(pl_row, 3, raw_p, cf_p)
+            ws_pl.write_number(pl_row, 4, eur, nf_p)
+            ws_pl.write_string(pl_row, 5, cond, cf_p)
+            ws_pl.write_string(pl_row, 6, stock, cf_p)
+            ws_pl.write_string(pl_row, 7, dt, cf_p)
+            if surl.startswith(("http://", "https://")):
+                ws_pl.write_url(pl_row, 8, surl, url_fmt, string=surl)
+            else:
+                ws_pl.write_string(pl_row, 8, surl or "-", tf_p)
+            pl_row += 1
+
+    # ── Sheet 3: Conflicts & Checks (physical mismatches, disagreements & rejected claims) ──
+    ws_cf = wb.add_worksheet("Conflicts & Checks")
+    ws_cf.freeze_panes(1, 0)
+    ws_cf.set_row(0, 26)
+    cf_headers = ["Part no", "Check / Field", "Issue / Conflict", "Action Needed", "Source URLs"]
+    cf_widths = [16, 26, 48, 30, 56]
+    for col, (h, w) in enumerate(zip(cf_headers, cf_widths)):
+        ws_cf.set_column(col, col, w)
+        ws_cf.write_string(0, col, h, header_fmt)
+    cf_row = 1
+    for r in results:
+        for c in r.conflicts:
+            tf_c = alt_cell_fmt if cf_row % 2 == 0 else cell_fmt
+            urls_c = ", ".join(dict.fromkeys(cl.evidence.source_url for cl in c.claims if cl.evidence.source_url))
+            ws_cf.set_row(cf_row, 32)
+            ws_cf.write_string(cf_row, 0, r.part_number, center_fmt)
+            ws_cf.write_string(cf_row, 1, c.field_name, tf_c)
+            ws_cf.write_string(cf_row, 2, c.note, tf_c)
+            ws_cf.write_string(cf_row, 3, "Check physical label / OEM datasheet", tf_c)
+            ws_cf.write_string(cf_row, 4, urls_c, tf_c)
+            cf_row += 1
+        if r.rejected_claims:
+            tf_c = alt_cell_fmt if cf_row % 2 == 0 else cell_fmt
+            ws_cf.set_row(cf_row, 24)
+            ws_cf.write_string(cf_row, 0, r.part_number, center_fmt)
+            ws_cf.write_string(cf_row, 1, "rejected_unverified_claims", tf_c)
+            ws_cf.write_string(cf_row, 2, f"{len(r.rejected_claims)} claim(s) rejected by strict proof gate (missing quote / suffix mismatch / wrong value).", tf_c)
+            ws_cf.write_string(cf_row, 3, "Excluded from report automatically", tf_c)
+            ws_cf.write_string(cf_row, 4, "-", tf_c)
+            cf_row += 1
+
+    # ── Sheet 4: Potential Buyers (Exact 7-column layout) ──
     ws_pb = wb.add_worksheet("Potential Buyers")
     ws_pb.freeze_panes(1, 0)
     ws_pb.set_row(0, 26)

@@ -178,3 +178,98 @@ def test_qwen_options_deterministic_and_120s_timeout():
     assert kwargs["json"]["think"] is False
     assert kwargs["json"]["options"]["temperature"] == 0
     assert kwargs["json"]["options"]["num_ctx"] == 8192
+
+
+def test_reseller_suffixes_and_cross_category_rejected():
+    from rel_engine.reports import _split_alt_numbers
+    r = PartResearchResult(
+        part_number="P20798-001",
+        original_description="SPS-DRV SSD 1.92TB NVMe U.3 SFF RI SC",
+        matching_numbers=["P20798-001-02", "P20798-001-FS", "782995-001", "P20131-B21"],
+    )
+    hp_alt, mfg = _split_alt_numbers(r)
+    assert hp_alt == "P20131-B21"
+    assert mfg == "Not confirmed"
+
+    r2 = PartResearchResult(
+        part_number="DEL-MMRR9",
+        original_description="DIMM 32G 2133MHZ",
+        matching_numbers=["MMRR9-BN", "SNPMMRR9C/32G"],
+    )
+    _, mfg2 = _split_alt_numbers(r2)
+    assert "MMRR9-BN" not in mfg2
+    assert "SNPMMRR9C/32G" in mfg2
+
+    prov = LiveResearchProvider()
+    prov._fetched_at_map = {}
+    prov._jsonld_cache = {}
+    text = "HPE P20798-001 1.92TB NVMe SSD. Replaces: 782995-001 HPE 6TB SAS HDD 7200rpm. Option part number: P20131-B21."
+    claims = prov._extract_deterministic(
+        "P20798-001", "https://support.hpe.com/doc", "HPE P20798-001 1.92TB NVMe SSD", text,
+        description="SPS-DRV SSD 1.92TB NVMe U.3 SFF RI SC",
+    )
+    mns = [c.value for c in claims if c.category == "matching_number"]
+    assert "782995-001" not in mns
+    assert "P20131-B21" in mns
+
+
+def test_where_used_cleans_ads_cutoffs_and_duplicates():
+    from rel_engine.models import PartDetails
+    from rel_engine.reports import _format_where_used
+    r_ad = PartResearchResult(
+        part_number="P49752-001",
+        original_description="HPE NVMe SSD",
+        details=PartDetails(uses="Specifically crafted for seamless compatibility with HPE systems, this SSD ensures reliable integration"),
+    )
+    assert _format_where_used(r_ad) == "Not verified"
+
+    r_cut = PartResearchResult(
+        part_number="817087-001",
+        original_description="SPS-DR SSD 1.92TB 2.5 SATA",
+        details=PartDetails(uses="ss protection (PLP) - For use with Gen8 servers"),
+    )
+    assert _format_where_used(r_cut) == "Not verified"
+
+    r_dup = PartResearchResult(
+        part_number="817087-001",
+        original_description="SPS-DR SSD 1.92TB 2.5 SATA",
+        machines=["HPE ProLiant DL180 Gen9", "HPE ProLiant DL180 Gen9 Server"],
+    )
+    assert _format_where_used(r_dup) == "HPE ProLiant DL180 Gen9"
+
+
+def test_form_factor_conflict_detected():
+    url = "https://example.com/817087"
+    page = "HPE 817087-001 1.92TB 3.5-inch LFF SATA SSD $284.16"
+    ev = SourceEvidence(source_url=url, snippet=page)
+    claim = RawFactClaim(category="supplier", field_name="supplier", value={"asking_price": "$284.16"}, evidence=ev)
+    _, _, conflicts = verify_claims("817087-001", "SPS-DR SSD 1.92TB 6G 2.5 SATA RI PLP SCC", [claim], {url: page})
+    assert any("form_factor" in c.field_name for c in conflicts)
+
+
+def test_excel_includes_linked_resale_price_listings_and_conflicts(tmp_path: Path):
+    import openpyxl
+    from rel_engine.models import ConflictRecord, VerifiedFinding
+    from rel_engine.reports import export_excel
+
+    sup_url = "https://www.newtownspares.com/817087-001"
+    r = PartResearchResult(
+        part_number="817087-001",
+        original_description="SPS-DR SSD 1.92TB 6G 2.5 SATA RI PLP SCC",
+        suppliers=[
+            SupplierListing(supplier_name="Newtownspares", asking_price="$284.16", source_url=sup_url),
+            SupplierListing(supplier_name="OtherShop", asking_price="$575.00", source_url="https://othershop.example/817087"),
+        ],
+        conflicts=[ConflictRecord(part_number="817087-001", field_name="physical_check (form_factor)", claims=[], note='Check physical item! 2.5"/SFF vs 3.5"/LFF')],
+    )
+    out = export_excel([r], tmp_path / "audit.xlsx")
+    wb = openpyxl.load_workbook(out)
+    assert wb.sheetnames == ["Parts", "Price Listings", "Conflicts & Checks", "Potential Buyers"]
+    ws = wb["Parts"]
+    assert ws["K3"].hyperlink is not None and ws["K3"].hyperlink.target == sup_url
+    assert ws["V3"].value == "CHECK CONFLICT"
+    ws_pl = wb["Price Listings"]
+    assert ws_pl.max_row == 3
+    ws_pb = wb["Potential Buyers"]
+    exit_phones = [ws_pb.cell(row, 4).value for row in range(2, ws_pb.max_row + 1) if ws_pb.cell(row, 2).value == "exIT Technologies"]
+    assert exit_phones and "unconfirmed" in exit_phones[0].lower()

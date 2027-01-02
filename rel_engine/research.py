@@ -697,11 +697,23 @@ class LiveResearchProvider(ResearchProvider):
         pn = part.part_number.strip()
         desc = part.description.strip()
         open_spec = build_open_spec_query(desc)
-        queries = [
+        # OEM-first targeted query (HPE PartSurfer/Support or Dell) + open whole-internet queries
+        oem_query = None
+        pn_up = pn.upper()
+        if re.fullmatch(r"(?:P?\d{5,6}-001|\d{6}-(?:B21|001|S21|K21|L21))", pn_up):
+            oem_query = f'"{pn}" (site:support.hpe.com OR site:partsurfer.hpe.com OR site:buy.hpe.com OR site:hpe.com)'
+        elif pn_up.startswith("DEL-") or "DELL" in desc.upper():
+            clean_dell = re.sub(r"^DEL-", "", pn_up)
+            oem_query = f'"{clean_dell}" site:dell.com'
+
+        queries = []
+        if oem_query:
+            queries.append(oem_query)
+        queries.extend([
             base_query,
             f'"{pn}" price buy stock',
             f'"{pn}" option part number OR datasheet OR refurbished',
-        ]
+        ])
         if open_spec and len(open_spec) >= 6:
             queries.append(f"{open_spec} enterprise price buy")
         elif desc and len(desc) >= 6:
@@ -1413,10 +1425,18 @@ class LiveResearchProvider(ResearchProvider):
             flags=re.IGNORECASE,
         )[0]
         alt_patterns = [
-            re.compile(r"(?:replaces|equivalent|alternative|cross[- ]?ref(?:erence)?|option\s+(?:part|no|number)|supersedes|spare\s+part)[:\s#]+([A-Z0-9]{4,8}-(?:B21|001|S21|K21|L21|X21|191|591))", re.IGNORECASE),
-            re.compile(r"(?:replaces|equivalent|alternative|cross[- ]?ref(?:erence)?|option\s+(?:part|no|number)|supersedes)[:\s#]+([A-Z0-9\-]{6,22})", re.IGNORECASE),
+            re.compile(r"(?:replaces|equivalent|alternative|cross[- ]?ref(?:erence)?|option\s+(?:part\s+)?(?:no\.?|number)|option\s+part|supersedes|spare\s+(?:part\s+)?(?:no\.?|number))[:\s#]+([A-Z0-9]{4,8}-(?:B21|001|S21|K21|L21|H21|X21|191|591))", re.IGNORECASE),
+            re.compile(r"(?:replaces|equivalent|alternative|cross[- ]?ref(?:erence)?|option\s+(?:part\s+)?(?:no\.?|number)|option\s+part|supersedes)[:\s#]+([A-Z0-9\-]{6,22})", re.IGNORECASE),
         ]
         seen_alts: set[str] = set()
+        _reseller_suffix_re = re.compile(
+            r"-(?:0\d|FS|BN|AM|AX|IG|CR|RF|REF|PULL|NEW|OS|BULK|RW|OE|OEM|RC|NOB|OB|US|EU)$",
+            re.IGNORECASE,
+        )
+        _exp_cap_m = re.search(r"\b(\d+(?:\.\d+)?)\s*(tb|gb)\b", description.lower())
+        _exp_cap = f"{_exp_cap_m.group(1)}{_exp_cap_m.group(2)}" if _exp_cap_m else None
+        _exp_type = "ssd" if "ssd" in description.lower() else ("hdd" if re.search(r"\b(hdd|7\.2k|10k|15k)\b", description.lower()) else None)
+
         def _is_valid_pn_token(tok: str) -> bool:
             if len(tok) < 5 or len(tok) > 22:
                 return False
@@ -1424,7 +1444,11 @@ class LiveResearchProvider(ResearchProvider):
                 return False
             if re.fullmatch(r"\d{12,14}", tok):  # skip EAN/UPC barcodes like 0735858421232
                 return False
-            if tok == part_number.strip().upper():
+            pn_up = part_number.strip().upper()
+            if tok == pn_up:
+                return False
+            # Reject third-party / reseller suffix variants (e.g. P20798-001-02, P20798-001-FS, MMRR9-BN)
+            if tok.startswith(pn_up + "-") or _reseller_suffix_re.search(tok):
                 return False
             return True
 
@@ -1433,15 +1457,27 @@ class LiveResearchProvider(ResearchProvider):
                 alt_pn = m_alt.group(1).strip().upper().strip("-.")
                 if not _is_valid_pn_token(alt_pn) or alt_pn in seen_alts:
                     continue
+                a_s = max(0, m_alt.start() - 35)
+                a_e = min(len(text), m_alt.end() + 55)
+                alt_snip = text[a_s:a_e].strip()
+                clause_left = max(0, text.rfind(".", max(0, m_alt.start() - 60), m_alt.start()) + 1)
+                clause_right_dot = text.find(".", m_alt.end(), min(len(text), m_alt.end() + 70))
+                clause_right = clause_right_dot if clause_right_dot != -1 else min(len(text), m_alt.end() + 70)
+                clause_low = text[clause_left:clause_right].lower()
+                # Reject cross-product mismatches in same clause (e.g. 6TB HDD 782995-001 for a 1.92TB NVMe SSD)
+                if _exp_type == "ssd" and re.search(r"\b(hdd|hard\s+drive|7200\s*rpm|10k\s*rpm|15k\s*rpm)\b", clause_low):
+                    continue
+                if _exp_cap:
+                    snip_cap_m = re.search(r"\b(\d+(?:\.\d+)?)\s*(tb|gb)\b", clause_low)
+                    if snip_cap_m and f"{snip_cap_m.group(1)}{snip_cap_m.group(2)}" != _exp_cap:
+                        continue
                 seen_alts.add(alt_pn)
-                a_s = max(0, m_alt.start() - 30)
-                a_e = min(len(text), m_alt.end() + 50)
                 claims.append(
                     RawFactClaim(
                         category="matching_number",
                         field_name="matching_number",
                         value=alt_pn,
-                        evidence=_ev("public", text[a_s:a_e].strip()),
+                        evidence=_ev("public", alt_snip),
                     )
                 )
                 if len(seen_alts) >= 4:
@@ -1461,7 +1497,13 @@ class LiveResearchProvider(ResearchProvider):
             text,
             re.IGNORECASE,
         )
+        seen_mod_keys: set[str] = set()
         for mod in dict.fromkeys(m.strip() for m in machine_models):
+            clean_mod = re.sub(r"\s+server$", "", mod.strip(), flags=re.IGNORECASE)
+            mod_key = re.sub(r"\s+", " ", clean_mod.lower())
+            if mod_key in seen_mod_keys or len(clean_mod) < 5:
+                continue
+            seen_mod_keys.add(mod_key)
             m_mod = re.search(re.escape(mod), text, re.IGNORECASE)
             if m_mod:
                 ms = max(0, m_mod.start() - 25)
@@ -1470,22 +1512,26 @@ class LiveResearchProvider(ResearchProvider):
                     RawFactClaim(
                         category="machine",
                         field_name="machine",
-                        value=mod,
+                        value=clean_mod,
                         evidence=_ev("public", text[ms:me].strip()),
                     )
                 )
 
-        # Detect uses / machines / applications
+        # Detect uses / compatibility — reject marketing fluff and mid-word cut-off fragments
         use_match = re.search(
-            r"([^.]{0,40}\b(?:used in|designed for|suitable for|compatible with|for HPE|for Dell|ProLiant|PowerEdge|"
-            r"automation|packaging|conveyor|CNC|server|servers|storage|data cent(?:er|re)|pump|motor|factory|machinery)\b[^.]{0,80})",
+            r"(?:^|[.!?;]\s+)([A-Z][^.!?]{8,140}\b(?:compatible with|used in|for use with|designed for|"
+            r"ProLiant|PowerEdge|Apollo|Synergy|StoreEasy|3PAR|ThinkSystem|SIMATIC|Cisco UCS)\b[^.!?]{0,80})",
             text,
-            re.IGNORECASE,
         )
         if use_match:
             u_snip = use_match.group(1).strip()
-            # Prefer real machine/use text over bare page titles
-            if not any(noise in u_snip.lower() for noise in ("shop ", " | ", "cart", "wishlist")):
+            u_low = u_snip.lower()
+            _ad_noise = (
+                "shop ", " | ", "cart", "wishlist", "add to", "free shipping", "buy now",
+                "specifically crafted", "seamless compatibility", "reliable integration",
+                "established hardware", "star", "rating", "review", "⭐", "best price",
+            )
+            if not any(noise in u_low for noise in _ad_noise) and not u_snip[0].islower():
                 claims.append(
                     RawFactClaim(
                         category="part_detail",
@@ -1618,10 +1664,12 @@ class LiveResearchProvider(ResearchProvider):
             if all_p:
                 local_pn_pos = pn_idx - win_start
                 def _price_score(item: tuple[int, int, float, str, str]) -> tuple[int, int]:
-                    ps, pe, _, _, _ = item
+                    ps, pe, amt_cand, _, _ = item
                     ctx = text[max(0, win_start + ps - 30) : min(len(text), win_start + pe + 30)].lower()
                     is_noise = 1 if any(w in ctx for w in ("shipping", "delivery", "freight", "cable", "screw", "bracket")) and "cable" not in description.lower() else 0
-                    return (is_noise, abs(ps - local_pn_pos))
+                    # Down-rank tiny placeholder/fee prices (<10) for enterprise SSD/HDD/RAM/server parts
+                    is_tiny_fee = 1 if (amt_cand < 10.0 and any(k in description.lower() for k in ("ssd", "hdd", "nvme", "dimm", "server", "cpu", "switch"))) else 0
+                    return (is_noise + is_tiny_fee, abs(ps - local_pn_pos))
                 picked = min(all_p, key=_price_score)
                 ps, pe, amt, cur, raw_p = picked
                 abs_s = win_start + ps

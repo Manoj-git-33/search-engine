@@ -160,12 +160,12 @@ def verify_claims(
             )
         )
 
-    conflicts = _detect_conflicts(part_number, verified)
+    conflicts = _detect_conflicts(part_number, verified, original_description)
     return verified, rejected, conflicts
 
 
 def _detect_conflicts(
-    part_number: str, verified: list[VerifiedFinding]
+    part_number: str, verified: list[VerifiedFinding], original_description: str = ""
 ) -> list[ConflictRecord]:
     """Detect disagreements across verified sources for single-value fields and key specs."""
     single_value_fields = ("in_production", "manufacturer")
@@ -223,6 +223,63 @@ def _detect_conflicts(
                         note=f"Sources disagree on {label}: {', '.join(sorted(group_map.keys()))}.",
                     )
                 )
+
+    # Detect physical form-factor (2.5"/SFF vs 3.5"/LFF) and interface (SAS vs SATA vs NVMe) conflicts
+    def _norm_ff(text: str) -> set[str]:
+        low = (text or "").lower()
+        out: set[str] = set()
+        if re.search(r'\b(sff|2\.5\s*(?:in|inch|")?)\b', low):
+            out.add('2.5"/SFF')
+        if re.search(r'\b(lff|3\.5\s*(?:in|inch|")?)\b', low):
+            out.add('3.5"/LFF')
+        return out
+
+    def _norm_iface(text: str) -> set[str]:
+        low = (text or "").lower()
+        out: set[str] = set()
+        for kw, lbl in (("nvme", "NVMe"), ("sas", "SAS"), ("sata", "SATA")):
+            if re.search(rf"\b{kw}\b", low):
+                out.add(lbl)
+        return out
+
+    desc_ff = _norm_ff(original_description)
+    desc_if = _norm_iface(original_description)
+    ff_found: dict[str, list[VerifiedFinding]] = {}
+    if_found: dict[str, list[VerifiedFinding]] = {}
+
+    for f in verified:
+        if f.category not in ("part_detail", "supplier"):
+            continue
+        blob = f"{f.value} {f.evidence.snippet}"
+        for ff in _norm_ff(blob):
+            ff_found.setdefault(ff, []).append(f)
+        for iface in _norm_iface(blob):
+            if_found.setdefault(iface, []).append(f)
+
+    # Flag if sources disagree OR contradict the input list description
+    all_ff = set(ff_found.keys()) | desc_ff
+    if len(all_ff) > 1 and ff_found:
+        involved_ff = [item for lst in ff_found.values() for item in lst][:10]
+        conflicts.append(
+            ConflictRecord(
+                part_number=part_number,
+                field_name="physical_check (form_factor)",
+                claims=involved_ff,
+                note=f"Check physical item! Form factor mismatch across list/sources: {', '.join(sorted(all_ff))}.",
+            )
+        )
+
+    all_if = set(if_found.keys()) | desc_if
+    if len(all_if) > 1 and if_found and not (all_if == {"NVMe", "SATA"} and "tri-mode" in original_description.lower()):
+        involved_if = [item for lst in if_found.values() for item in lst][:10]
+        conflicts.append(
+            ConflictRecord(
+                part_number=part_number,
+                field_name="physical_check (interface)",
+                claims=involved_if,
+                note=f"Check physical item! Interface mismatch across list/sources: {', '.join(sorted(all_if))}.",
+            )
+        )
 
     return conflicts
 
