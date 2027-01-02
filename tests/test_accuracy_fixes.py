@@ -181,11 +181,13 @@ def test_qwen_options_deterministic_and_120s_timeout():
 
 
 def test_reseller_suffixes_and_cross_category_rejected():
+    from rel_engine.models import Product
     from rel_engine.reports import _split_alt_numbers
     r = PartResearchResult(
         part_number="P20798-001",
         original_description="SPS-DRV SSD 1.92TB NVMe U.3 SFF RI SC",
         matching_numbers=["P20798-001-02", "P20798-001-FS", "PRODUCTS", "BROWSER", "0735858421232", "P20131-B21"],
+        dynamic_product=Product(part_number="P20798-001", replacement_numbers=["P20131-B21"]),
     )
     hp_alt, mfg = _split_alt_numbers(r)
     assert hp_alt == "P20131-B21"

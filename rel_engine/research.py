@@ -23,6 +23,18 @@ from rel_engine.collectors.firecrawl import FirecrawlClient
 from rel_engine.collectors.searxng import SearXNGClient
 from rel_engine.hybrid_verify import exact_part_number_match
 from rel_engine.multi_search import build_multi_queries, build_open_spec_query, parallel_discover
+from rel_engine.dynamic_extractor import (
+    build_dynamic_product,
+    extract_html_spec_pairs,
+    extract_jsonld_facts,
+    is_official_brand_domain,
+    plan_localized_queries,
+    understand_product,
+    verify_fact,
+    verify_replacement,
+)
+from rel_engine.fx import fetch_daily_rates
+from rel_engine.locale_registry import get_locale, has_replacement_phrase
 from rel_engine.pricing import (
     detect_pack_size,
     extract_jsonld_product,
@@ -696,27 +708,30 @@ class LiveResearchProvider(ResearchProvider):
         pn = part.part_number.strip()
         desc = part.description.strip()
         open_spec = build_open_spec_query(desc)
-        # OEM-first targeted query (HPE PartSurfer/Support or Dell) + open whole-internet queries
-        oem_query = None
-        pn_up = pn.upper()
-        if re.fullmatch(r"(?:P?\d{5,6}-001|\d{6}-(?:B21|001|S21|K21|L21))", pn_up):
-            oem_query = f'"{pn}" (site:support.hpe.com OR site:partsurfer.hpe.com OR site:buy.hpe.com OR site:hpe.com)'
-        elif pn_up.startswith("DEL-") or "DELL" in desc.upper():
-            clean_dell = re.sub(r"^DEL-", "", pn_up)
-            oem_query = f'"{clean_dell}" site:dell.com'
-
-        queries = []
-        if oem_query:
-            queries.append(oem_query)
-        queries.extend([
-            base_query,
-            f'"{pn}" price buy stock',
-            f'"{pn}" option part number OR datasheet OR refurbished',
-        ])
+        # Product-agnostic understanding + localized multi-country query plan (zero HPE/Dell hardcoding)
+        self._last_dynamic_product = None
+        self._raw_html_cache: dict[str, str] = {}
+        self._learned_brand_domains: dict[str, str] = {}
+        understanding = understand_product(pn, desc)
+        saved_brand_dom = None
+        brand_dom_map = getattr(self, "brand_domains", None) or {}
+        if understanding.brand:
+            saved_brand_dom = brand_dom_map.get(understanding.brand.lower())
+        loc_queries = plan_localized_queries(
+            pn,
+            desc,
+            understanding,
+            countries or ["US"],
+            official_domain=saved_brand_dom,
+        )
+        queries = [lq.query for lq in loc_queries]
+        if base_query not in queries:
+            queries.insert(0, base_query)
         if open_spec and len(open_spec) >= 6:
-            queries.append(f"{open_spec} enterprise price buy")
-        elif desc and len(desc) >= 6:
-            queries.append(f"{desc} equivalent OR price")
+            spec_q = f"{open_spec} {get_locale((countries or ['US'])[0]).price_term}"
+            if spec_q not in queries:
+                queries.append(spec_q)
+        queries = queries[:8]
         pages: dict[str, str] = {}
         claims: list[RawFactClaim] = []
         serper_snippets: dict[str, tuple[str, str]] = {}
@@ -801,6 +816,7 @@ class LiveResearchProvider(ResearchProvider):
                             return fc_res
                     fetch_notes.append(f"{resp.status_code}")
                     return None
+                self._raw_html_cache[target_url] = resp.text
                 jsonld = extract_jsonld_product(resp.text)
                 if jsonld:
                     self._jsonld_cache[target_url] = jsonld
@@ -844,10 +860,48 @@ class LiveResearchProvider(ResearchProvider):
                             break
 
         page_docs_for_ai: list[tuple[str, str, str]] = []
+        dyn_verified_facts = []
+        dyn_replacements: list[str] = []
+        dyn_brand: Optional[str] = understanding.brand
+        dyn_cat: Optional[str] = understanding.category if understanding.category != "Unknown" else None
+        dyn_official_dom: Optional[str] = saved_brand_dom
         for url, title, text in fetched_docs[: self.max_pages]:
             pages[url] = text
             claims.extend(self._extract_deterministic(part.part_number, url, title, text, description=part.description))
             page_docs_for_ai.append((url, title, text[:2500]))
+            raw_html = self._raw_html_cache.get(url, "")
+            ts_fetched = self._fetched_at_map.get(url, utc_now_iso())
+            j_brand, j_cat, j_facts = extract_jsonld_facts(raw_html, part.part_number, url, ts_fetched)
+            if j_brand and not dyn_brand:
+                dyn_brand = j_brand
+            if j_cat and not dyn_cat:
+                dyn_cat = j_cat
+            if (j_brand or dyn_brand) and not dyn_official_dom and is_official_brand_domain(j_brand or dyn_brand, url):
+                dyn_official_dom = _registrable_domain(url)
+                self._learned_brand_domains[(j_brand or dyn_brand).lower()] = dyn_official_dom
+            t_facts = extract_html_spec_pairs(raw_html, part.part_number, url, ts_fetched)
+            for df in j_facts + t_facts:
+                checked = verify_fact(df, part.part_number, text)
+                if checked.verified:
+                    dyn_verified_facts.append(checked)
+        for c in claims:
+            if c.category == "matching_number" and isinstance(c.value, str):
+                ok_r, _ = verify_replacement(c.value, c.evidence.snippet, part.part_number, pages.get(c.evidence.source_url, ""))
+                if ok_r and c.value not in dyn_replacements:
+                    dyn_replacements.append(c.value)
+        fx_info = fetch_daily_rates(allow_network=False)
+        self._last_dynamic_product = build_dynamic_product(
+            part_number=part.part_number,
+            understanding=understanding,
+            verified_facts=dyn_verified_facts[:60],
+            replacement_numbers=dyn_replacements,
+            search_queries=queries,
+            countries=[c.upper() for c in (countries or ["US"])],
+            rate_date=fx_info.rate_date,
+            brand_override=dyn_brand,
+            category_override=dyn_cat,
+            official_domain=dyn_official_dom,
+        )
 
         # Always extract from Serper's live Google snippets for all remaining URLs
         snippet_docs: list[tuple[str, str, str]] = []
@@ -1029,14 +1083,14 @@ class LiveResearchProvider(ResearchProvider):
             return href
         return None
 
-    def _search_google_serper(self, query: str, api_key: str, gl: str = "us") -> list[str]:
+    def _search_google_serper(self, query: str, api_key: str, gl: str = "us", hl: str = "en") -> list[str]:
         for attempt in range(2):
             try:
                 with httpx.Client(verify=_SSL_CTX, timeout=max(10.0, self.timeout)) as client:
                     resp = client.post(
                         "https://google.serper.dev/search",
                         headers={"X-API-KEY": api_key, "Content-Type": "application/json"},
-                        json={"q": query, "gl": gl, "hl": "en", "num": 15},
+                        json={"q": query, "gl": gl, "hl": hl, "num": 15},
                     )
                 if resp.status_code == 200:
                     data = resp.json()
@@ -1114,7 +1168,8 @@ class LiveResearchProvider(ResearchProvider):
         searx_url = os.environ.get("SEARXNG_URL", "").strip()
         if searx_url and time.monotonic() >= LiveResearchProvider._searxng_down_until:
             sx_client = SearXNGClient(base_url=searx_url, timeout=5.0, max_retries=1)
-            sx_hits = sx_client.search(query, count=12)
+            sx_lang = get_locale((getattr(self, "_target_countries", ["us"]) or ["us"])[0]).hl
+            sx_hits = sx_client.search(query, count=12, language=sx_lang)
             if sx_hits:
                 cache = getattr(self, "_serper_cache", None)
                 ts_map = getattr(self, "_fetched_at_map", None)
@@ -1135,20 +1190,23 @@ class LiveResearchProvider(ResearchProvider):
         serper_key = os.environ.get("SERPER_API_KEY")
         if serper_key:
             sel = getattr(self, "_target_countries", ["us"])
-            target_gls = ["us"]
-            for c in sel:
-                gl_c = "gb" if c == "uk" else c
-                if gl_c not in target_gls:
-                    target_gls.append(gl_c)
-                    break  # Cap at 2 countries per query for speed
-            for gl_code in target_gls:
-                s_urls = self._search_google_serper(query, serper_key, gl=gl_code)
+            locales_to_hit = []
+            seen_gl: set[str] = set()
+            for c in sel[:4]:
+                loc = get_locale(c)
+                if loc.gl not in seen_gl:
+                    seen_gl.add(loc.gl)
+                    locales_to_hit.append(loc)
+            if not locales_to_hit:
+                locales_to_hit = [get_locale("US")]
+            for loc in locales_to_hit:
+                s_urls = self._search_google_serper(query, serper_key, gl=loc.gl, hl=loc.hl)
                 if s_urls:
                     for u in s_urls:
                         if u not in merged:
                             merged.append(u)
-                    statuses.append(f"serper_{gl_code}={len(s_urls)}")
-                if len(merged) >= 24:
+                    statuses.append(f"serper_{loc.gl}_{loc.hl}={len(s_urls)}")
+                if len(merged) >= 28:
                     break
 
         if merged:
@@ -1439,8 +1497,13 @@ class LiveResearchProvider(ResearchProvider):
             flags=re.IGNORECASE,
         )[0]
         alt_patterns = [
-            re.compile(r"(?:replaces|equivalent|alternative|cross[- ]?ref(?:erence)?|option\s+(?:part\s+)?(?:no\.?|number)|option\s+part|supersedes|spare\s+(?:part\s+)?(?:no\.?|number))[:\s#]+([A-Z0-9]{4,8}-(?:B21|001|S21|K21|L21|H21|X21|191|591))", re.IGNORECASE),
-            re.compile(r"(?:replaces|equivalent|alternative|cross[- ]?ref(?:erence)?|option\s+(?:part\s+)?(?:no\.?|number)|option\s+part|supersedes)[:\s#]+([A-Z0-9\-]{6,22})", re.IGNORECASE),
+            # Universal replacement / cross-reference patterns across EN, DE, FR, ES, IT, JA, ZH (no HPE suffix assumptions)
+            re.compile(
+                r"(?:replaces|replacement\s+for|equivalent(?:\s+to)?|alternative|cross[- ]?ref(?:erence)?|"
+                r"option\s+(?:part\s+)?(?:no\.?|number)|option\s+part|supersedes|superseded\s+by|"
+                r"ersatz\s+für|ersetzt|remplace|sostituisce|reemplaza|代替|互換)[:\s#]+([A-Z0-9][A-Z0-9\-/]{3,22})",
+                re.IGNORECASE,
+            ),
         ]
         seen_alts: set[str] = set()
         _reseller_suffix_re = re.compile(

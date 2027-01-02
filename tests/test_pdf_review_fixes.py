@@ -286,7 +286,8 @@ def test_l1_l5_l6_l10_m11_m12_reports_and_bridge(tmp_path: Path):
     )
     assert _lowest_resale_with_source(r_alt_only) == (None, "")
 
-    # M11: mixed currencies converted in PDF summary range
+    # M11: mixed currencies converted in PDF summary range using active daily FX rate (not hardcoded €86.00)
+    from rel_engine.pricing import to_eur
     r_mix = PartResearchResult(
         part_number="P102",
         suppliers=[
@@ -294,8 +295,10 @@ def test_l1_l5_l6_l10_m11_m12_reports_and_bridge(tmp_path: Path):
             SupplierListing(supplier_name="EU", asking_price="€200.00", source_url="https://eu.test/1"),
         ],
     )
+    expected_usd_eur = to_eur(100.0, "USD")
+    assert expected_usd_eur is not None
     res_txt = _format_resale_value(r_mix)
-    assert "€86.00" in res_txt and "€200.00" in res_txt
+    assert f"€{expected_usd_eur:,.2f}" in res_txt and "€200.00" in res_txt
 
     # M12: missing internal QTY shows "Not provided", not supplier stock
     rows = build_rel_summary_rows(
@@ -339,8 +342,8 @@ def test_l1_l5_l6_l10_m11_m12_reports_and_bridge(tmp_path: Path):
     st.save_sensitive("P102", SensitiveRecord(part_number="P102", cost="$100", sales=None))
     xlsx_out = export_excel([r_mix], tmp_path / "out.xlsx", storage=st, show_sensitive=True)
     wb = openpyxl.load_workbook(xlsx_out)
-    # M11: $100 cost converted to EUR ~€86.00 (not €100.00)
-    assert abs(float(wb["Parts"]["E3"].value) - 86.0) < 0.01
+    # M11: $100 cost converted to EUR using active daily FX rate (not €100.00)
+    assert abs(float(wb["Parts"]["E3"].value) - expected_usd_eur) < 0.01
     # L3: zero hardcoded buyback directory
     pb_names = [wb["Potential Buyers"].cell(i, 2).value for i in range(2, wb["Potential Buyers"].max_row + 1)]
     assert "exIT Technologies" not in pb_names

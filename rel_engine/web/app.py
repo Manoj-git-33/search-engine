@@ -201,12 +201,17 @@ def _research_single(part: PartInput, country_list: list[str], provider_name: st
         elif (has_data or provider_name == "demo") and desc_matches:
             return cached, True
     res_provider = get_provider(provider_name)
+    if hasattr(res_provider, "brand_domains"):
+        res_provider.brand_domains = storage.list_brand_domains()
     raw_claims, pages = res_provider.research_part(part, country_list)
     verified, rejected, conflicts = verify_claims(
         part.part_number, part.description, raw_claims, pages
     )
     part_res = build_part_result(part.part_number, part.description, verified, rejected, conflicts)
     part_res.buyers = score_and_classify_buyers(verified, part_res.machines, country_list)
+    part_res.dynamic_product = getattr(res_provider, "_last_dynamic_product", None)
+    for b_name, b_dom in (getattr(res_provider, "_learned_brand_domains", None) or {}).items():
+        storage.save_brand_domain(b_name, b_dom)
     storage.save_part_result(part_res)
     return part_res, False
 

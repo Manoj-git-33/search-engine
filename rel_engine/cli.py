@@ -115,6 +115,8 @@ def run_pipeline(
                     results.append(cached)
                     progress.advance(task)
                     continue
+            if hasattr(res_provider, "brand_domains"):
+                res_provider.brand_domains = storage.list_brand_domains()
             raw_claims, pages = res_provider.research_part(part, country_list)
             verified, rejected, conflicts = verify_claims(
                 part.part_number, part.description, raw_claims, pages
@@ -125,6 +127,9 @@ def run_pipeline(
             part_res.buyers = score_and_classify_buyers(
                 verified, part_res.machines, country_list
             )
+            part_res.dynamic_product = getattr(res_provider, "_last_dynamic_product", None)
+            for b_name, b_dom in (getattr(res_provider, "_learned_brand_domains", None) or {}).items():
+                storage.save_brand_domain(b_name, b_dom)
             storage.save_part_result(part_res)
             results.append(part_res)
             progress.advance(task)
@@ -296,6 +301,8 @@ def lookup_part(
     else:
         res_provider = get_provider(provider)
         console.print(f"[bold cyan]Searching '{part.part_number}' using provider '{provider}'...[/bold cyan]")
+        if hasattr(res_provider, "brand_domains"):
+            res_provider.brand_domains = storage.list_brand_domains()
         raw_claims, pages = res_provider.research_part(part, country_list)
         verified, rejected, conflicts = verify_claims(
             part.part_number, part.description, raw_claims, pages
@@ -304,6 +311,9 @@ def lookup_part(
             part.part_number, part.description, verified, rejected, conflicts
         )
         part_res.buyers = score_and_classify_buyers(verified, part_res.machines, country_list)
+        part_res.dynamic_product = getattr(res_provider, "_last_dynamic_product", None)
+        for b_name, b_dom in (getattr(res_provider, "_learned_brand_domains", None) or {}).items():
+            storage.save_brand_domain(b_name, b_dom)
         storage.save_part_result(part_res)
 
     sensitive = storage.get_sensitive(part_res.part_number) if can_view_sensitive(role) else None

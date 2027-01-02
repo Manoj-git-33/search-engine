@@ -92,6 +92,13 @@ class Storage:
                     details TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS brand_domains (
+                    brand TEXT PRIMARY KEY,
+                    official_domain TEXT NOT NULL,
+                    source_url TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
 
@@ -299,6 +306,7 @@ class Storage:
                 )
             ]
             rebuilt.findings = result.findings
+            rebuilt.dynamic_product = result.dynamic_product
             rebuilt.updated_at = orig_updated_at
             self.save_part_result(rebuilt)
             self.log_action(
@@ -308,6 +316,40 @@ class Storage:
                 f"status={new_status.value}",
             )
         return updated
+
+    def save_brand_domain(self, brand: str, official_domain: str, source_url: str = "") -> None:
+        """Persist a dynamically discovered official brand website so future lookups search it first."""
+        b = (brand or "").strip().lower()
+        dom = (official_domain or "").strip().lower()
+        if not b or not dom:
+            return
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO brand_domains (brand, official_domain, source_url, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(brand) DO UPDATE SET
+                    official_domain = excluded.official_domain,
+                    source_url = excluded.source_url,
+                    updated_at = excluded.updated_at
+                """,
+                (b, dom, source_url, utc_now_iso()),
+            )
+
+    def get_brand_domain(self, brand: str) -> Optional[str]:
+        b = (brand or "").strip().lower()
+        if not b:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT official_domain FROM brand_domains WHERE brand = ?", (b,)
+            ).fetchone()
+        return str(row["official_domain"]) if row else None
+
+    def list_brand_domains(self) -> dict[str, str]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT brand, official_domain FROM brand_domains").fetchall()
+        return {str(r["brand"]): str(r["official_domain"]) for r in rows}
 
     def log_action(self, actor: str, action: str, target: str, details: str = "") -> None:
         with self._connect() as conn:

@@ -427,9 +427,12 @@ def build_rel_summary_rows(
     return rows
 
 
-USD_TO_EUR_RATE = 0.86
-GBP_TO_EUR_RATE = 1.17
-INR_TO_EUR_RATE = 1.0 / 91.0
+from rel_engine.fx import fetch_daily_rates as _fetch_daily_rates
+
+_FX_INFO = _fetch_daily_rates(allow_network=False)
+USD_TO_EUR_RATE = _FX_INFO.to_eur_factor("USD") or 0.86
+GBP_TO_EUR_RATE = _FX_INFO.to_eur_factor("GBP") or 1.17
+INR_TO_EUR_RATE = _FX_INFO.to_eur_factor("INR") or (1.0 / 91.0)
 
 def _parse_numeric(raw_val: object) -> Optional[float]:
     if raw_val is None:
@@ -484,32 +487,22 @@ def _clean_part_token(tok: str, own_pn: str) -> bool:
 
 
 def _split_alt_numbers(result: PartResearchResult) -> tuple[str, str]:
-    """Separate HPE/OEM option numbers from relevant manufacturing part numbers."""
-    hp_alts: list[str] = []
-    mfg_parts: list[str] = []
-    for num in result.matching_numbers:
+    """Separate verified replacement numbers from other cross-reference part numbers (format-agnostic)."""
+    dyn_repls: list[str] = list((result.dynamic_product.replacement_numbers if result.dynamic_product else []) or [])
+    repl_out: list[str] = []
+    other_out: list[str] = []
+    for num in dict.fromkeys(list(result.matching_numbers) + dyn_repls):
         nu = num.strip()
         if not _clean_part_token(nu, result.part_number):
             continue
-        if re.search(r"-(B21|S21|K21|L21|H21|X21|191|591)$", nu, re.IGNORECASE):
-            if nu not in hp_alts:
-                hp_alts.append(nu)
-        elif re.search(r"-001$", nu, re.IGNORECASE):
-            if nu not in hp_alts:
-                hp_alts.append(nu)
-        else:
-            if nu not in mfg_parts:
-                mfg_parts.append(nu)
-    for a in result.alternatives:
-        ap = (a.part_number or "").strip()
-        if not ap or ap.lower() == "not found":
-            continue
-        m = re.search(r"\b([A-Z0-9]{4,8}-(?:B21|S21|K21|L21|H21|X21))\b", ap, re.IGNORECASE)
-        if m and m.group(1).upper() not in hp_alts:
-            hp_alts.append(m.group(1).upper())
+        if nu in dyn_repls:
+            if nu not in repl_out:
+                repl_out.append(nu)
+        elif nu not in other_out:
+            other_out.append(nu)
     return (
-        ", ".join(hp_alts[:4]) if hp_alts else "Not confirmed",
-        ", ".join(mfg_parts[:4]) if mfg_parts else "Not confirmed",
+        ", ".join(repl_out[:4]) if repl_out else "Not confirmed",
+        ", ".join(other_out[:4]) if other_out else "Not confirmed",
     )
 
 
@@ -916,12 +909,13 @@ def export_excel(
     else:
         ws.write_number(total_row, 3, 0, total_qty_fmt)
 
-    # L4: Honest dynamic notes based on the actual report run and dated exchange rate
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    # L4 + Live FX: Honest dynamic notes showing exact FX rate date and source
+    fx_now = _fetch_daily_rates(allow_network=False)
+    live_usd_eur = fx_now.to_eur_factor("USD") or USD_TO_EUR_RATE
     note_row = total_row + 2
-    ws.write_string(note_row, 1, "Yellow cells are for your own figures (selling price and regional unit sales).", note_fmt)
-    ws.write_string(note_row + 1, 1, f"Approx. USD to EUR rate ({today_str}):", note_fmt)
-    ws.write_number(note_row + 1, 2, USD_TO_EUR_RATE, note_rate_fmt)
+    ws.write_string(note_row, 1, "Yellow cells are for your own figures (selling price and regional unit sales — not public data).", note_fmt)
+    ws.write_string(note_row + 1, 1, f"USD to EUR rate ({fx_now.rate_date}, {fx_now.source}):", note_fmt)
+    ws.write_number(note_row + 1, 2, live_usd_eur, note_rate_fmt)
     ws.merge_range(
         note_row + 2, 1, note_row + 2, 10,
         "Market resale value is the lowest verified exact-PN seller asking price converted to EUR (see Price Listings tab for source links, condition, and alternative-product listings). Asking prices are not guaranteed buyer offers.",
@@ -1068,9 +1062,40 @@ def export_excel(
     disc_row = max(len(buyer_rows), 1) + 2
     ws_pb.merge_range(
         disc_row, 1, disc_row, 6,
-        "Only buyers discovered dynamically from verified public sources are shown. Always confirm purchase intent and contact details directly.",
+        "Only buyers discovered dynamically from verified public sources are shown. Buyer names and 6/3/1-month regional sales are typically private — shown as 'Not available' unless loaded from your own sales records.",
         note_fmt,
     )
+
+    # ── Optional Sheet 5: Dynamic Facts (open name/value/unit specs for ANY product type) ──
+    all_dyn_facts = [
+        (r.part_number, r.dynamic_product.category, r.dynamic_product.brand or "Unknown", f)
+        for r in results
+        if r.dynamic_product and r.dynamic_product.facts
+        for f in r.dynamic_product.facts
+    ]
+    if all_dyn_facts:
+        ws_df = wb.add_worksheet("Dynamic Facts")
+        ws_df.freeze_panes(1, 0)
+        ws_df.set_row(0, 26)
+        df_headers = ["Part no", "Category", "Brand", "Spec Name", "Value", "Unit", "Exact Quote", "Source URL"]
+        df_widths = [18, 22, 18, 24, 24, 10, 48, 52]
+        for col, (h, w) in enumerate(zip(df_headers, df_widths)):
+            ws_df.set_column(col, col, w)
+            ws_df.write_string(0, col, h, header_fmt)
+        for idx, (pn_v, cat_v, br_v, fact) in enumerate(all_dyn_facts, start=1):
+            tf = alt_cell_fmt if idx % 2 == 0 else cell_fmt
+            ws_df.set_row(idx, 24)
+            ws_df.write_string(idx, 0, pn_v, tf)
+            ws_df.write_string(idx, 1, cat_v, tf)
+            ws_df.write_string(idx, 2, br_v, tf)
+            ws_df.write_string(idx, 3, fact.name, tf)
+            ws_df.write_string(idx, 4, fact.value, tf)
+            ws_df.write_string(idx, 5, fact.unit, tf)
+            ws_df.write_string(idx, 6, fact.quote[:240], tf)
+            if fact.source_url and fact.source_url.startswith(("http://", "https://")):
+                ws_df.write_url(idx, 7, fact.source_url, url_fmt, string=fact.source_url)
+            else:
+                ws_df.write_string(idx, 7, fact.source_url or "-", tf)
 
     try:
         wb.close()
@@ -1305,6 +1330,16 @@ def export_pdf(
         for label, val in zip(REL_SUMMARY_HEADERS, row_vals):
             field_rows.append([_p(label, field_style), _p(val, val_style)])
 
+        if r.dynamic_product and r.dynamic_product.facts:
+            fact_lines = [
+                f"{f.name}: {f.value}{(' ' + f.unit) if f.unit else ''}"
+                for f in r.dynamic_product.facts[:12]
+            ]
+            field_rows.append([
+                _p(f"Verified Specs ({r.dynamic_product.category})", field_style),
+                _p("; ".join(fact_lines), val_style),
+            ])
+
         if r.conflicts:
             conflict_txt = "; ".join(f"{c.field_name}: {c.note}" for c in r.conflicts)
             field_rows.append([
@@ -1371,6 +1406,8 @@ def export_pdf(
         [_p("Status: Found", field_style), _p("Product identity, manufacturer, or supplier listings verified against saved source pages.", val_style)],
         [_p("Status: Conflict", field_style), _p("Two or more sources disagree (e.g., lifecycle or spec); both claims are preserved for human review.", val_style)],
         [_p("Status: Not found", field_style), _p("No verified public web record was found; values are never guessed.", val_style)],
+        [_p("FX Rate Date", field_style), _p(f"{_fetch_daily_rates(allow_network=False).rate_date} ({_fetch_daily_rates(allow_network=False).source})", val_style)],
+        [_p("Known Limits", field_style), _p("No system can read the whole internet, and some sites block automated reading. Buyer names and 6/3/1-month regional sales are typically private and shown as 'Not available' unless provided from internal company records.", val_style)],
     ], colWidths=[45 * mm, 133 * mm])
     notes_tbl.setStyle(TableStyle([
         ("ROWBACKGROUNDS", (0, 0), (-1, -1), [colors.white, rel_soft]),

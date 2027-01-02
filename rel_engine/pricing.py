@@ -13,6 +13,9 @@ from typing import Any, Optional
 
 from bs4 import BeautifulSoup
 
+from rel_engine.fx import fetch_daily_rates
+
+# Backwards-compatible defaults (runtime conversions always use daily FX API cache via fx.py)
 USD_TO_EUR_RATE = 0.86
 GBP_TO_EUR_RATE = 1.17
 INR_TO_EUR_RATE = 1.0 / 91.0
@@ -23,16 +26,18 @@ SGD_TO_EUR_RATE = 0.65
 
 EUR_TO_USD_RATE = 1.0 / USD_TO_EUR_RATE
 
-_TO_EUR_MAP = {
-    "EUR": 1.0,
-    "USD": USD_TO_EUR_RATE,
-    "GBP": GBP_TO_EUR_RATE,
-    "INR": INR_TO_EUR_RATE,
-    "AUD": AUD_TO_EUR_RATE,
-    "CAD": CAD_TO_EUR_RATE,
-    "HKD": HKD_TO_EUR_RATE,
-    "SGD": SGD_TO_EUR_RATE,
-}
+
+def get_exchange_rate_info(allow_network: bool = True) -> dict[str, Any]:
+    """Return active daily EUR-based rates with rate_date and source."""
+    fx = fetch_daily_rates(allow_network=allow_network)
+    usd_to_eur = fx.to_eur_factor("USD") or USD_TO_EUR_RATE
+    return {
+        "base": "EUR",
+        "usd_to_eur": round(usd_to_eur, 6),
+        "rate_date": fx.rate_date,
+        "source": fx.source,
+        "currencies": sorted(fx.rates_per_eur.keys()),
+    }
 
 _CURRENCY_PREFIX_MAP = {
     "$": "USD",
@@ -56,12 +61,36 @@ _CURRENCY_PREFIX_MAP = {
     "₹": "INR",
     "RS.": "INR",
     "INR": "INR",
+    "¥": "JPY",
+    "JP¥": "JPY",
+    "JPY": "JPY",
+    "CNY": "CNY",
+    "RMB": "CNY",
+    "₩": "KRW",
+    "KRW": "KRW",
+    "CHF": "CHF",
+    "SEK": "SEK",
+    "NOK": "NOK",
+    "DKK": "DKK",
+    "PLN": "PLN",
+    "ZŁ": "PLN",
+    "CZK": "CZK",
+    "HUF": "HUF",
+    "RON": "RON",
+    "BRL": "BRL",
+    "R$": "BRL",
+    "MXN": "MXN",
+    "TRY": "TRY",
+    "₺": "TRY",
+    "ZAR": "ZAR",
+    "NZD": "NZD",
+    "NZ$": "NZD",
 }
 
 _NUM_PAT = r"\d{1,3}(?:[.,]\d{2,3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?"
 # Require strict word boundaries on alphabetic codes and exclude bare "RS" (avoids '2RS', 'RS 485', 'Drivers 5')
-_SYM_CUR = r"(?:US\$|AU\$|CA\$|HK\$|SG\$|A\$|C\$|S\$|[$€£₹])"
-_CODE_CUR = r"(?:USD|EUR|GBP|INR|AUD|CAD|HKD|SGD|Rs\.)"
+_SYM_CUR = r"(?:US\$|AU\$|CA\$|HK\$|SG\$|NZ\$|A\$|C\$|S\$|R\$|JP¥|[$€£₹¥₩₺])"
+_CODE_CUR = r"(?:USD|EUR|GBP|INR|AUD|CAD|HKD|SGD|NZD|JPY|CNY|RMB|KRW|CHF|SEK|NOK|DKK|PLN|CZK|HUF|RON|BRL|MXN|TRY|ZAR|Rs\.)"
 
 PRICE_PATTERN = re.compile(
     rf"(?:(?P<pre_cur>(?<![A-Za-z0-9]){_CODE_CUR}\b|{_SYM_CUR})\s*(?P<pre_num>{_NUM_PAT})(?![A-Za-z0-9])"
@@ -169,17 +198,25 @@ def format_currency_amount(amount: float, currency: str) -> str:
 def to_eur(amount: Optional[float], currency: Optional[str]) -> Optional[float]:
     if amount is None or amount <= 0:
         return None
-    rate = _TO_EUR_MAP.get((currency or "USD").upper())
-    if rate is None:
+    fx = fetch_daily_rates(allow_network=False)
+    factor = fx.to_eur_factor((currency or "USD").upper())
+    if factor is None:
         return None
-    return round(amount * rate, 2)
+    return round(amount * factor, 2)
 
 
 def to_usd(amount: Optional[float], currency: Optional[str]) -> Optional[float]:
-    eur = to_eur(amount, currency)
-    if eur is None:
+    if amount is None or amount <= 0:
         return None
-    return round(eur * EUR_TO_USD_RATE, 2)
+    cur = (currency or "USD").upper()
+    if cur == "USD":
+        return round(amount, 2)
+    fx = fetch_daily_rates(allow_network=False)
+    eur_factor = fx.to_eur_factor(cur)
+    if eur_factor is None:
+        return None
+    usd_per_eur = fx.rates_per_eur.get("USD") or EUR_TO_USD_RATE
+    return round(amount * eur_factor * usd_per_eur, 2)
 
 
 def _iter_jsonld_objects(data: Any):

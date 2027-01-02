@@ -163,6 +163,32 @@ class AlternativePart(BaseModel):
     source_url: str
 
 
+class Fact(BaseModel):
+    """Open-schema verified technical fact — works for any product type (SSD, bearing, PLC, pump, car part)."""
+    name: str
+    value: str
+    unit: str = ""
+    quote: str
+    source_url: str
+    fetched_at: str = ""
+    verified: bool = False
+    rejection_reason: Optional[str] = None
+
+
+class Product(BaseModel):
+    """Product-agnostic record learned at search time rather than hardcoded per industry."""
+    part_number: str
+    category: str = "Unknown"
+    brand: Optional[str] = None
+    official_domain: Optional[str] = None
+    facts: list[Fact] = Field(default_factory=list)
+    replacement_numbers: list[str] = Field(default_factory=list)
+    search_queries: list[str] = Field(default_factory=list)
+    countries_searched: list[str] = Field(default_factory=list)
+    rate_date: str = ""
+    notes: list[str] = Field(default_factory=list)
+
+
 class PartResearchResult(BaseModel):
     part_number: str
     original_description: str = ""
@@ -181,4 +207,5 @@ class PartResearchResult(BaseModel):
     unique_urls_count: int = 0
     independent_sources_count: int = 0
     independent_confirmations_count: int = 0
+    dynamic_product: Optional[Product] = None
     updated_at: str = Field(default_factory=utc_now_iso)
